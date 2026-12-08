@@ -19,6 +19,7 @@ export const SUPER_ADMIN_EMAILS = [
   'tri.dao@buymed.com',       // mig 127a (2026-11-14, ad hoc) — DB mirror cùng batch
   'duc.nguyenminh@buymed.com', // mig 130a (2026-11-19, ad hoc) — DB mirror cùng batch
   'tuyen.ly@buymed.com',       // mig 133a (2026-11-25, ad hoc) — DB mirror cùng batch
+  'uyen.truong@buymed.com',    // mig 133b (2026-12-08, ad hoc) — DB mirror cùng batch
 ]
 
 export function isSuperAdminEmail(email: string | null | undefined): boolean {
