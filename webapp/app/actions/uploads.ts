@@ -13,6 +13,9 @@ import { carePeriodOf } from '@/lib/care/time'
 import { CARE_PROOF_MAX_BYTES, CARE_PROOF_PUBLIC_BASE, careProofKey, careStaffTaskBlock, isCareProofMime } from '@/lib/care/my'
 import { getCareStaffAccess } from '@/lib/care/server/my'
 import { isCareQaActive } from '@/lib/care/server/qaUi'
+import { PRIVATE_BUCKET_MARKER, createPrivateUploadSession, isPrivateStorageReady } from '@/lib/storage/gcsPrivate'
+import { isLivePhotoPolicy } from '@/lib/tasks/photoPolicy'
+import { LIVE_PHOTO_MAX_BYTES, LIVE_PHOTO_MIME, LIVE_THUMB_MAX_BYTES, UUID_RE, livePhotoUrl } from '@/lib/tasks/server/livePhoto'
 
 // Authorized upload-URL minting for direct-to-GCS uploads. THIS IS THE SECURITY
 // BOUNDARY that replaces Supabase Storage RLS for GCS uploads — it must mirror
@@ -21,6 +24,8 @@ import { isCareQaActive } from '@/lib/care/server/qaUi'
 //                               store_manager of a store-level task. Not archived.
 //   task-inputs/<uploadId>/...→ admin only.
 //   prescriptions/<storeId>/..→ staff/store_manager of that store.
+//   task-photos/<taskId>/<fileId>/… (purpose 'task_live_photo', TASK-CAMERA-1) → KHO RIÊNG TƯ: chỉ người đã được
+//                               reserveTaskPhoto cấp chỗ; key lấy từ DB, không nhận từ client; không có URL công khai.
 // Returns a resumable session URL the browser PUTs the file to, plus the final
 // public URL to persist (same DB shape as the Supabase public URL).
 
@@ -29,7 +34,7 @@ const MAX_AUDIO = 15 * 1024 * 1024
 const MAX_VIDEO = 50 * 1024 * 1024  // matches the Supabase bucket cap (no video regression)
 const MAX_DOC   = 10 * 1024 * 1024
 
-type UploadPurpose = 'task_result' | 'task_input' | 'prescription' | 'prescription_care' | 'announcement_asset' | 'fs_product' | 'care_proof'
+type UploadPurpose = 'task_result' | 'task_input' | 'prescription' | 'prescription_care' | 'announcement_asset' | 'fs_product' | 'care_proof' | 'task_live_photo'
 
 export interface CreateUploadUrlInput {
   purpose:      UploadPurpose
@@ -44,11 +49,16 @@ export interface CreateUploadUrlInput {
   announcementId?: string // announcement_asset — real id (edit) or a client temp id (create)
   itemId?:      string  // fs_product — the fs_session_items id
   boxKey?:      number  // fs_product — 1..5
+  fileId?:      string  // task_live_photo — ID do reserveTaskPhoto cấp
+  variant?:     'orig' | 'thumb' // task_live_photo — ảnh lớn hoặc thumbnail của cùng ID
 }
 
 type Result = { error: string } | { sessionUrl: string; publicUrl: string; key: string }
 
 export async function createUploadUrl(input: CreateUploadUrlInput): Promise<Result> {
+  // TASK-CAMERA-1: ảnh chụp trực tiếp đi kho riêng tư, KHÔNG phụ thuộc STORAGE_PROVIDER và không có đường Supabase / công khai.
+  if (input.purpose === 'task_live_photo') return createLivePhotoUploadUrl(input)
+
   // When GCS is off, the client keeps its existing Supabase upload path.
   if (!isGcsEnabled()) return { error: 'GCS_DISABLED' }
 
@@ -73,11 +83,17 @@ export async function createUploadUrl(input: CreateUploadUrlInput): Promise<Resu
   if (input.purpose === 'task_result') {
     if (!input.taskId) return { error: 'Thiếu taskId' }
     const outputType = ['image', 'video', 'file'].includes(input.outputType ?? '') ? input.outputType! : 'file'
+    // select('*'): cột photo_policy chỉ có sau migration 134 — bản app này phải chạy được cả trước 134 (deploy cờ tắt trước).
     const { data: task } = await supabase
       .from('tasks')
-      .select('assigned_to, store_id, assignment_mode, archived_at')
+      .select('*')
       .eq('id', input.taskId).maybeSingle()
     if (!task || task.archived_at) return { error: 'Task không hợp lệ' }
+    // Server quyết định nơi lưu từ task: task yêu cầu ảnh trực tiếp không nhận ảnh qua đường công khai này.
+    // Task ảnh trực tiếp: không nhận ảnh có sẵn ở BẤT KỲ ô nào (kể cả gửi ảnh qua ô "File") — ảnh chỉ đi đường chụp trong app.
+    if (isLivePhotoPolicy(task.photo_policy) && (outputType === 'image' || ct.startsWith('image/'))) {
+      return { error: 'Task này chỉ nhận ảnh chụp trực tiếp trong ứng dụng' }
+    }
     const { data: me } = await supabase.from('users').select('role, store_id').eq('id', user.id).single()
     const isAssignee = task.assigned_to === user.id
     // Store-level task (assignment_mode='store', unassigned): ANY staff OR
@@ -239,5 +255,44 @@ export async function createUploadUrl(input: CreateUploadUrlInput): Promise<Resu
     return { sessionUrl, publicUrl: publicUrlForKey(key), key }
   } catch (e) {
     return { error: e instanceof Error ? e.message : 'Không tạo được phiên upload' }
+  }
+}
+
+// TASK-CAMERA-1 (Q-242, mig 134) — phiên upload vào kho RIÊNG TƯ cho một ảnh đã được reserveTaskPhoto cấp chỗ. Server lấy object
+// key từ dòng task_uploaded_files (client chỉ gửi ID + loại ảnh), ràng cỡ + MIME vào phiên, GCS từ chối ghi đè (ifGenerationMatch=0).
+// `publicUrl` trả về là đường đọc CÓ KIỂM QUYỀN của app (/api/tasks/photos/<id>), không phải URL công khai; không trả object key.
+async function createLivePhotoUploadUrl(input: CreateUploadUrlInput): Promise<Result> {
+  const supabase = await createClient()
+  const { data: { user } } = await supabase.auth.getUser()
+  if (!user) return { error: 'Chưa đăng nhập' }
+  if (!input.fileId || !UUID_RE.test(input.fileId)) return { error: 'Ảnh không hợp lệ' }
+  const variant = input.variant === 'thumb' ? 'thumb' : input.variant === 'orig' ? 'orig' : null
+  if (!variant) return { error: 'Ảnh không hợp lệ' }
+  if (input.contentType !== LIVE_PHOTO_MIME) return { error: 'Chỉ nhận ảnh JPEG chụp trong ứng dụng' }
+  const size = Number(input.size) || 0
+  if (size <= 0) return { error: 'File rỗng' }
+  if (size > (variant === 'orig' ? LIVE_PHOTO_MAX_BYTES : LIVE_THUMB_MAX_BYTES)) return { error: 'File vượt giới hạn dung lượng' }
+  if (!isPrivateStorageReady()) return { error: 'Kho ảnh riêng tư chưa được cấu hình — vui lòng báo quản trị' }
+
+  const { data: row } = await supabaseAdmin
+    .from('task_uploaded_files')
+    .select('id, path, thumbnail_path, uploaded_by, photo_policy, bucket, capture_status, discarded_at, linked_at, expires_at')
+    .eq('id', input.fileId).maybeSingle()
+  if (!row || row.uploaded_by !== user.id || !isLivePhotoPolicy(row.photo_policy) || row.bucket !== PRIVATE_BUCKET_MARKER) {
+    return { error: 'Không tìm thấy ảnh' }
+  }
+  if (row.discarded_at || row.linked_at || row.capture_status !== 'reserved') return { error: 'Ảnh không còn nhận tải lên — vui lòng chụp lại' }
+  // CAM-03: quá hạn nháp ⇒ không mở phiên upload mới, kể cả khi cron chưa kịp đánh dấu.
+  if (!(Date.parse(String(row.expires_at)) > Date.now())) return { error: 'Ảnh đã quá hạn 24 giờ — vui lòng chụp lại' }
+  const key = variant === 'orig' ? row.path : row.thumbnail_path
+  if (!key) return { error: 'Không tìm thấy ảnh' }
+
+  const origin = (await headers()).get('origin') || process.env.NEXT_PUBLIC_APP_URL || 'https://duocsi.circa.vn'
+  try {
+    const sessionUrl = await createPrivateUploadSession(key, LIVE_PHOTO_MIME, origin, size)
+    return { sessionUrl, publicUrl: livePhotoUrl(input.fileId, variant), key: '' }
+  } catch (e) {
+    console.error('[task-photo upload-url]', e instanceof Error ? e.message : 'lỗi')
+    return { error: 'Không tạo được phiên tải ảnh — vui lòng thử lại' }
   }
 }

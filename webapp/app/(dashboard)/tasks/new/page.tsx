@@ -4,6 +4,7 @@ import { TaskForm } from '@/components/tasks/TaskForm'
 import { EmptyState } from '@/components/ds/EmptyState'
 import { getSmStoreIds } from '@/lib/authz'
 import { canCreateTask } from '@/lib/tasks/smScope'
+import { isTasksLivePhotoEnabled } from '@/lib/tasks/flags'
 import { ClipboardList } from 'lucide-react'
 
 export default async function NewTaskPage({
@@ -69,6 +70,7 @@ export default async function NewTaskPage({
         currentUserRole={profile?.role ?? 'staff'}
         currentUserStoreId={profile?.store_id ?? null}
         initialTaskType={mode === 'recurring' && !isSm ? 'recurring' : undefined}
+        livePhotoEnabled={isTasksLivePhotoEnabled() && profile?.role === 'admin'}
       />
     </div>
   )

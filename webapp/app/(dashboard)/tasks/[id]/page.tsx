@@ -12,6 +12,8 @@ import { TaskReviewNote } from '@/components/tasks/TaskReviewNote'
 import { RequestResubmitSection } from '@/components/tasks/RequestResubmitSection'
 import { ExtendDeadlineForm } from '@/components/tasks/ExtendDeadlineForm'
 import { TaskResultCard } from '@/components/tasks/TaskResultCard'
+import type { LivePhotoContext } from '@/components/tasks/TaskCameraDialog'
+import { isLivePhotoPolicy } from '@/lib/tasks/photoPolicy'
 import { InputDataDisplay } from '@/components/tasks/InputDataDisplay'
 import { deleteTask, requestResubmit, extendDeadline } from '@/app/actions/tasks'
 import { createFeedbackThread, addFeedbackMessage, resolveFeedbackThread } from '@/app/actions/feedback'
@@ -276,6 +278,22 @@ export default async function TaskDetailPage({ params }: { params: Promise<{ id:
     && displayStatus !== 'done'
     && isSubmitterForTask
     && !hasAlreadySubmitted
+
+  // TASK-CAMERA-1 (mig 134): task ghim photo_policy = live_geo_v1 ⇒ form nộp chỉ nhận ảnh chụp trực tiếp. Đi theo policy CỦA
+  // TASK (không theo cờ — tắt cờ không hạ yêu cầu của task đang mở). Cột chỉ có sau 134; trước đó giá trị là undefined ⇒ không
+  // truy vấn thêm gì. Tên nhà thuốc ĐƯỢC GIAO (dòng cuối của dấu) chỉ đọc khi cần form nộp; không cần toạ độ cửa hàng.
+  const taskIsLivePhoto = isLivePhotoPolicy((task as { photo_policy?: string | null }).photo_policy)
+  let livePhoto: LivePhotoContext | null = null
+  if (taskIsLivePhoto && canSubmit && !isStaffParent) {
+    const { data: liveStore } = task.store_id
+      ? await supabase.from('stores').select('code, name').eq('id', task.store_id).maybeSingle()
+      : { data: null }
+    livePhoto = {
+      taskId:    id,
+      storeCode: (liveStore?.code as string | null) ?? null,
+      storeName: (liveStore?.name as string | null) ?? null,
+    }
+  }
 
   // Admin (manager of this task) always sees the selector. The submitter
   // (staff/store) keeps it for execution status (todo/in_progress) until they
@@ -564,6 +582,7 @@ export default async function TaskDetailPage({ params }: { params: Promise<{ id:
                 <span className="flex items-center gap-2 text-[16px] font-bold">
                   Nộp kết quả
                   {displayStatus === 'overdue' && <StatusBadge tone="danger" size="sm">Quá hạn</StatusBadge>}
+                  {taskIsLivePhoto && <StatusBadge tone="info" size="sm">Ảnh chụp trực tiếp</StatusBadge>}
                 </span>
               }
             >
@@ -578,6 +597,7 @@ export default async function TaskDetailPage({ params }: { params: Promise<{ id:
                   role={userRole}
                   isStoreLevelTask={isStoreLevelTask}
                   storeStaff={(storeUsers ?? []).filter((u) => u.role === 'staff')}
+                  livePhoto={livePhoto}
                 />
             </Panel>
           )}
@@ -597,6 +617,7 @@ export default async function TaskDetailPage({ params }: { params: Promise<{ id:
                       submitted_by:   r.user_id as string,
                       performed_by:   r.performed_by as string | null,
                     }}
+                    live={taskIsLivePhoto}
                   />
                 ))}
             </Panel>

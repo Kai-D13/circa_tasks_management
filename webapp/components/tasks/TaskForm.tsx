@@ -16,6 +16,7 @@ import { Check, Plus, X, Paperclip, Link2, Settings } from 'lucide-react'
 import { TaskInputAttachments, type TaskInputAttachmentsHandle } from '@/components/tasks/TaskInputAttachments'
 import { TaskExcelSplitPanel, type ExcelSplitState } from '@/components/tasks/TaskExcelSplitPanel'
 import { cn } from '@/lib/utils'
+import { isLivePhotoPolicy } from '@/lib/tasks/photoPolicy'
 import { Panel } from '@/components/ds/Panel'
 import { FILTER_ACTIVE } from '@/components/ds/DataToolbar'
 import {
@@ -82,9 +83,11 @@ interface Props {
   // Preselects the task-type toggle (e.g. /tasks/new?mode=recurring from the
   // schedules page). Create mode only — edit always stays adhoc.
   initialTaskType?: TaskType
+  // TASK-CAMERA-1: cờ TASKS_LIVE_PHOTO_ENABLED (server truyền xuống) — hiện ô "Yêu cầu chụp trực tiếp…" khi tạo lịch có output Ảnh.
+  livePhotoEnabled?: boolean
 }
 
-export function TaskForm({ stores, users, currentUserRole, currentUserStoreId, task, initialTaskType }: Props) {
+export function TaskForm({ stores, users, currentUserRole, currentUserStoreId, task, initialTaskType, livePhotoEnabled }: Props) {
   const [pending, startTransition] = useTransition()
   const router = useRouter()
 
@@ -93,6 +96,8 @@ export function TaskForm({ stores, users, currentUserRole, currentUserStoreId, t
   const [assignedTo, setAssignedTo] = useState(task?.assigned_to ?? '')
   const [priority, setPriority]     = useState<TaskPriority>(task?.priority ?? 'normal')
   const [outputs, setOutputs]       = useState<RequiredOutput[]>(task?.required_outputs ?? [])
+  // TASK-CAMERA-1: chỉ áp dụng cho lịch định kỳ có output Ảnh; mặc định tắt, không lưu vào bản nháp.
+  const [livePhoto, setLivePhoto]   = useState(false)
   // Description is now rich-text HTML (controlled) — fed to RichTextEditor + a
   // hidden input named "description" so form/draft plumbing is unchanged.
   const [description, setDescription] = useState<string>(task?.description ?? '')
@@ -295,6 +300,8 @@ export function TaskForm({ stores, users, currentUserRole, currentUserStoreId, t
   const canExcel     = canImportExcel(currentUserRole)
   const isBroadcast = canCreate && !task && scope !== 'single'
   const isEditMode  = !!task
+  // TASK-CAMERA-1: task yêu cầu ảnh chụp trực tiếp ⇒ khoá ô cửa hàng + kết quả Ảnh khi sửa (server giữ giá trị cũ, DB chặn lần nữa).
+  const liveLocked  = isEditMode && isLivePhotoPolicy((task as { photo_policy?: string | null } | undefined)?.photo_policy)
   const isRecurring = taskType === 'recurring' && !isEditMode
 
   // SM: `stores` đã được route lọc theo phân công nên hiện TẤT CẢ là đúng.
@@ -423,12 +430,13 @@ export function TaskForm({ stores, users, currentUserRole, currentUserStoreId, t
   }
 
   function handleStoreChange(v: string | null) {
-    if (!v) return
+    if (!v || liveLocked) return
     setStoreId(v)
     if (!users.find((u) => u.id === assignedTo && u.store_id === v)) setAssignedTo('')
   }
 
   function toggleOutput(val: RequiredOutput) {
+    if (liveLocked && val === 'image') return
     setOutputs((prev) =>
       prev.includes(val) ? prev.filter((o) => o !== val) : [...prev, val]
     )
@@ -470,6 +478,7 @@ export function TaskForm({ stores, users, currentUserRole, currentUserStoreId, t
           deadlineOffsetHours: deadlineOffset,
           storeIds,
           assignmentMode:      effectiveStaffMode ? 'staff_all' : 'store',
+          ...(livePhotoEnabled ? { photoPolicy: livePhoto && outputs.includes('image') ? 'live_geo_v1' as const : 'standard' as const } : {}),
         })
         if (result?.error) {
           restoreDraftSnapshot(draftSnapshot)
@@ -886,8 +895,14 @@ export function TaskForm({ stores, users, currentUserRole, currentUserStoreId, t
                       options={visibleStores.map((s) => ({ value: s.id, label: s.name }))}
                       onValueChange={handleStoreChange}
                       placeholder="Cửa hàng..."
+                      disabled={liveLocked}
                       triggerClassName={cn(control, 'rounded-v2-control')}
                     />
+                    {liveLocked && (
+                      <p className="mt-1 text-[12px] text-muted-foreground" data-testid="task-form-live-store-lock">
+                        Task yêu cầu ảnh chụp trực tiếp in tên nhà thuốc được giao lên ảnh nên không đổi được cửa hàng. Cần giao cho cửa hàng khác thì tạo task mới.
+                      </p>
+                    )}
                   </div>
                   {!effectiveStaffMode && (
                     <div className="flex-1">
@@ -1230,13 +1245,15 @@ export function TaskForm({ stores, users, currentUserRole, currentUserStoreId, t
               <div className="flex flex-wrap gap-1.5">
                 {OUTPUT_OPTIONS.map(({ value, label }) => {
                   const on = outputs.includes(value)
+                  const locked = liveLocked && value === 'image'
                   return (
                     <button
                       key={value}
                       type="button"
                       aria-pressed={on}
+                      disabled={locked}
                       onClick={() => toggleOutput(value)}
-                      className={cn(chipBtn(on), 'px-2.5')}
+                      className={cn(chipBtn(on), 'px-2.5', locked && 'cursor-not-allowed opacity-70')}
                     >
                       {on
                         ? <Check aria-hidden="true" className="h-3.5 w-3.5" />
@@ -1246,6 +1263,28 @@ export function TaskForm({ stores, users, currentUserRole, currentUserStoreId, t
                   )
                 })}
               </div>
+              {liveLocked && (
+                <p className="text-[12px] text-muted-foreground" data-testid="task-form-live-output-lock">
+                  Task yêu cầu ảnh chụp trực tiếp nên kết quả Ảnh là bắt buộc — không bỏ được.
+                </p>
+              )}
+              {/* TASK-CAMERA-1: chỉ lịch định kỳ có output Ảnh; server kiểm lại cờ, quyền, output và kho ảnh riêng tư. */}
+              {isRecurring && livePhotoEnabled && outputs.includes('image') && (
+                <div className="space-y-1" data-testid="task-form-live-photo">
+                  <label className="flex min-h-[44px] cursor-pointer items-center gap-2.5 text-[13px] font-medium">
+                    <input
+                      type="checkbox"
+                      checked={livePhoto}
+                      onChange={(e) => setLivePhoto(e.target.checked)}
+                      className="accent-primary h-4 w-4 shrink-0"
+                    />
+                    <span>Yêu cầu chụp trực tiếp kèm thời gian và vị trí</span>
+                  </label>
+                  <p className="text-[12px] text-muted-foreground">
+                    Áp dụng từ lượt tạo task tiếp theo. Nhân viên chỉ nộp được ảnh chụp ngay trong ứng dụng (không chọn ảnh có sẵn); ảnh được in giờ chụp, vị trí máy và tên nhà thuốc được giao.
+                  </p>
+                </div>
+              )}
             </div>
 
           </div>

@@ -1,6 +1,8 @@
 import { notFound, redirect } from 'next/navigation'
 import { createClient } from '@/lib/supabase/server'
 import { canAdminManageOwn } from '@/lib/authz'
+import { isTasksLivePhotoEnabled } from '@/lib/tasks/flags'
+import { normalizePhotoPolicy } from '@/lib/tasks/photoPolicy'
 import { type ScheduleCollaboratorRow } from '@/components/tasks/ShareScheduleDialog'
 import {
   ScheduleDetailView, ScheduleDetailErrorView,
@@ -106,6 +108,14 @@ export default async function ScheduleDetailPage({ params }: { params: Promise<{
   const weekdays    = (sched.weekdays as number[] | null) ?? []
   const config      = template?.config
 
+  // TASK-CAMERA-1: cột photo_policy chỉ có sau migration 134 (select '*' ⇒ trước đó là undefined = standard). Ô cấu hình hiện khi
+  // cờ đang bật, hoặc lịch ĐANG yêu cầu ảnh trực tiếp (cờ tắt vẫn phải thấy và tắt được).
+  const livePhotoEnabled = isTasksLivePhotoEnabled()
+  const photoPolicy = normalizePhotoPolicy((sched as { photo_policy?: string | null }).photo_policy)
+  const photo = livePhotoEnabled || photoPolicy === 'live_geo_v1'
+    ? { policy: photoPolicy, canChange: isOwner, canEnable: livePhotoEnabled }
+    : null
+
   return (
     <ScheduleDetailView
       scheduleId={id}
@@ -136,6 +146,7 @@ export default async function ScheduleDetailPage({ params }: { params: Promise<{
       adminOptions={adminOptions}
       myCollabError={!!myCollabError}
       shareDataError={!!shareDataError}
+      photo={photo}
     />
   )
 }
