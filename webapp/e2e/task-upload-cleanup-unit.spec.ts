@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import Module from 'node:module'
@@ -101,14 +102,19 @@ type Body = { ok: boolean; mode?: string; deleted?: number; errors?: string[]; l
 /** Gọi route thật với Supabase giả; trả phản hồi + số lời gọi mạng + bản chụp dòng trước / sau. */
 type RpcStub = () => { data: unknown; error: PgErr | null }
 const NO_RPC: RpcStub = () => ({ data: null, error: { code: 'PGRST202', message: 'no function' } })
-async function run(db: FakeDb, headers: Record<string, string> = { authorization: 'Bearer qa-cron' }, rpc: RpcStub = NO_RPC) {
+type Net = (url: string, init?: RequestInit) => Promise<Response>
+async function run(db: FakeDb, headers: Record<string, string> = { authorization: 'Bearer qa-cron' }, rpc: RpcStub = NO_RPC, net?: Net) {
   const admin = supabaseAdmin as unknown as { from: unknown; rpc: unknown }
   const saved = { from: admin.from, rpc: admin.rpc, secret: process.env.CRON_SECRET, fetch: globalThis.fetch }
   let network = 0
   admin.from = (t: string) => query(db, t)
   // Bản hợp nhất với TASK-CAMERA-1 còn gọi RPC dọn ảnh riêng tư: trả "DB chưa có hàm" để phần đó đứng yên.
   admin.rpc = async () => rpc()
-  globalThis.fetch = (async () => { network++; throw new Error('QA: không được gọi mạng') }) as typeof fetch
+  globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+    network++
+    if (!net) throw new Error('QA: không được gọi mạng')
+    return net(typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url, init)
+  }) as typeof fetch
   process.env.CRON_SECRET = 'qa-cron'
   const before = JSON.stringify(db.rows('task_uploaded_files'))
   try {
@@ -141,7 +147,7 @@ test.describe('TASK-UPLOAD-CLEANUP-1 · cron dọn tệp task thường chạy c
     expect(code(route)).not.toMatch(/deleteObject\(|storage\/gcs'|\.storage\b|\.remove\(/)
     expect(code(route)).toContain('scanPublicOrphanUploads()')
     // Nhật ký lỗi chỉ in mã, không in đường dẫn tệp.
-    for (const line of (route + scan).split('\n').filter((l) => l.includes('console.error'))) expect(line).not.toMatch(/\bpath\b|\bkeys?\b|\bk\b/)
+    for (const line of (route + scan).split('\n').filter((l) => l.includes('console.error'))) expect(line).not.toMatch(/\bpath\b|\bkeys?\b|\bk\b|\.message\b/)
   })
 
   test('publicKeyProblem: chỉ nhận tasks/<task của dòng>/image/<một tên tệp>', () => {
@@ -333,5 +339,216 @@ test.describe('TASK-UPLOAD-CLEANUP-1 · cron dọn tệp task thường chạy c
     } finally {
       if (savedBucket === undefined) delete process.env.GCS_PRIVATE_BUCKET; else process.env.GCS_PRIVATE_BUCKET = savedBucket
     }
+  })
+
+  // ── Phần ảnh riêng tư của bản hợp nhất (PM 17/12 §2.3) — kho giả ở mức HTTP ─────────────────────────────────────────────
+  const PRIVATE_BUCKET = 'qa-private-bucket', PUBLIC_BUCKET = 'qa-public-bucket'
+  type Store = { objects: Set<string>; fail: Set<string>; requests: { method: string; url: string }[] }
+  const mkStore = (...keys: string[]): Store => ({ objects: new Set(keys), fail: new Set(), requests: [] })
+  /** Google token + GCS JSON API giả: chỉ nhận DELETE vào bucket riêng tư; mọi URL khác trả 599 và bị kiểm ở cuối ca. */
+  const fakeGcs = (st: Store): Net => async (url, init) => {
+    const method = (init?.method ?? 'GET').toUpperCase()
+    st.requests.push({ method, url })
+    if (url === 'https://oauth2.googleapis.com/token') return new Response(JSON.stringify({ access_token: 'qa-token', expires_in: 3600 }), { status: 200 })
+    const m = /^https:\/\/storage\.googleapis\.com\/storage\/v1\/b\/([^/?]+)\/o\/([^/?]+)$/.exec(url)
+    if (method === 'DELETE' && m && decodeURIComponent(m[1]) === PRIVATE_BUCKET) {
+      const k = decodeURIComponent(m[2])
+      if (st.fail.has(k)) return new Response('qa', { status: 503 })
+      return new Response(null, { status: st.objects.delete(k) ? 204 : 404 })
+    }
+    return new Response('qa: unexpected', { status: 599 })
+  }
+  const deletesOf = (st: Store) => st.requests.filter((q) => q.method === 'DELETE')
+  /** Mọi request ra ngoài chỉ là token hoặc DELETE vào bucket riêng tư, key trong vùng task-photos/. Không có kho công khai / Supabase cũ. */
+  function expectOnlyPrivateDeletes(st: Store) {
+    for (const q of st.requests) {
+      if (q.url === 'https://oauth2.googleapis.com/token') continue
+      expect(q.method, q.url).toBe('DELETE')
+      expect(q.url.startsWith(`https://storage.googleapis.com/storage/v1/b/${PRIVATE_BUCKET}/o/task-photos%2F`), 'chỉ xoá kho riêng tư, vùng task-photos/').toBe(true)
+      expect(q.url).not.toContain(PUBLIC_BUCKET)
+    }
+  }
+  const claimFrom = (db: FakeDb): RpcStub => () => ({
+    data: db.rows('task_uploaded_files').filter((r) => r.bucket === 'gcs-private' && r.discarded_at && !r.deleted_at)
+      .map((r) => ({ id: r.id, path: r.path, thumbnail_path: r.thumbnail_path })), error: null,
+  })
+  const privateRow = (id: string) => file({ id, bucket: 'gcs-private', path: `task-photos/${T1}/${id}/a_orig.jpg`, thumbnail_path: `task-photos/${T1}/${id}/a_thumb.jpg`, discarded_at: hoursAgo(1), photo_policy: 'live_geo_v1' })
+  const publicSnapshot = (db: FakeDb) => JSON.stringify(db.rows('task_uploaded_files').filter((r) => r.bucket !== 'gcs-private'))
+  async function withPrivateEnv(fn: () => Promise<void>) {
+    const keys = ['GCS_PRIVATE_BUCKET', 'GCS_BUCKET', 'GCS_SA_KEY'] as const
+    const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]))
+    const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } })
+    process.env.GCS_PRIVATE_BUCKET = PRIVATE_BUCKET
+    process.env.GCS_BUCKET = PUBLIC_BUCKET
+    process.env.GCS_SA_KEY = JSON.stringify({ client_email: 'qa-cleanup@qa.invalid', private_key: privateKey, project_id: 'qa' })
+    try { await fn() } finally { for (const k of keys) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k] } }
+  }
+  const isMerged = () => fs.readFileSync(path.join(__dirname, '..', 'app/api/cron/cleanup-uploads/route.ts'), 'utf8').includes('cleanupLivePhotos')
+  type Live = { deleted: number; failed: number; skipped?: string; errors: string[]; purge: { purged: number; failed: number; skipped?: string; errors: string[] } }
+
+  test('ảnh riêng tư xoá một phần (hai chiều): 500, không đánh dấu cả cặp, không mất việc thử lại; lần sau hoàn tất đúng một lần', async () => {
+    test.skip(!isMerged(), 'chỉ có ở bản hợp nhất với TASK-CAMERA-1')
+    await withPrivateEnv(async () => {
+      for (const failing of ['orig', 'thumb'] as const) {
+        const db = new FakeDb()
+        const pub = file(), p = privateRow(`p-${failing}`)
+        db.rows('task_uploaded_files').push(pub, p)
+        const st = mkStore(p.path as string, p.thumbnail_path as string)
+        const bad = (failing === 'orig' ? p.path : p.thumbnail_path) as string, good = (failing === 'orig' ? p.thumbnail_path : p.path) as string
+        st.fail.add(bad)
+        const pubBefore = publicSnapshot(db)
+
+        const r1 = await run(db, undefined, claimFrom(db), fakeGcs(st))
+        expect(r1.status, failing).toBe(500)
+        expect(r1.body.errors, failing).toEqual(['storage_delete_failed:1'])
+        expect(r1.body.live_photos as Live, failing).toMatchObject({ deleted: 0, failed: 1, purge: { purged: 0, failed: 0 } })
+        expect(r1.body.public, 'lỗi riêng tư không che phần công khai').toMatchObject({ scanned: 1, eligible: 1 })
+        expect(r1.body.deleted).toBe(0)
+        expect(p.deleted_at, 'cặp chưa xong ⇒ không đánh dấu').toBeNull()
+        expect(db.rows('task_photo_purge_queue'), 'chưa xong ⇒ chưa xếp lượt quét cuối').toEqual([])
+        expect([...st.objects], 'tệp lỗi còn nguyên, tệp kia đã xoá').toEqual([bad])
+        expect(deletesOf(st).length).toBe(2)
+
+        st.fail.clear()
+        const r2 = await run(db, undefined, claimFrom(db), fakeGcs(st))
+        expect(r2.status, failing).toBe(200)
+        expect(r2.body.ok).toBe(true)
+        expect(r2.body.live_photos as Live).toMatchObject({ deleted: 1, failed: 0, errors: [], purge: { purged: 0, failed: 0 } })
+        expect(typeof p.deleted_at).toBe('string')
+        expect(db.rows('task_photo_purge_queue').map((q) => [q.path, q.thumbnail_path, q.final])).toEqual([[p.path, p.thumbnail_path, true]])
+        expect(st.objects.size).toBe(0)
+        expect(deletesOf(st).length, 'thử lại xoá cả cặp (tệp đã mất trả 404, vẫn tính là xong)').toBe(4)
+        void good
+
+        const markedAt = p.deleted_at
+        const r3 = await run(db, undefined, claimFrom(db), fakeGcs(st))
+        expect(r3.status).toBe(200)
+        expect(r3.body.live_photos as Live).toMatchObject({ deleted: 0, failed: 0, purge: { purged: 0 } })
+        expect(deletesOf(st).length, 'đã xong ⇒ không xoá lại').toBe(4)
+        expect(p.deleted_at).toBe(markedAt)
+        expect(db.rows('task_photo_purge_queue')).toHaveLength(1)
+        expect(db.rows('task_logs').filter((l) => l.action === 'cleanup_live_photos')).toHaveLength(2)
+
+        expectOnlyPrivateDeletes(st)
+        expect(publicSnapshot(db), 'dòng công khai y nguyên').toBe(pubBefore)
+      }
+    })
+  })
+
+  test('hàng đợi quét cuối xoá một phần: giữ dòng, 500; thử lại dời lịch đúng một lần, lượt cuối bỏ dòng đúng một lần', async () => {
+    test.skip(!isMerged(), 'chỉ có ở bản hợp nhất với TASK-CAMERA-1')
+    await withPrivateEnv(async () => {
+      const db = new FakeDb()
+      const q = { id: 'q1', path: `task-photos/${T2}/q1/a_orig.jpg`, thumbnail_path: `task-photos/${T2}/q1/a_thumb.jpg`, final: false, not_before: hoursAgo(1) }
+      db.rows('task_photo_purge_queue').push(q)
+      const st = mkStore(q.path, q.thumbnail_path)
+      st.fail.add(q.thumbnail_path)
+
+      const r1 = await run(db, undefined, NO_RPC, fakeGcs(st))
+      expect(r1.status).toBe(500)
+      expect(r1.body.errors).toEqual(['storage_delete_failed:1'])
+      expect((r1.body.live_photos as Live).purge).toMatchObject({ purged: 0, failed: 1 })
+      expect(q).toMatchObject({ final: false, not_before: q.not_before })
+      expect([...st.objects]).toEqual([q.thumbnail_path])
+
+      st.fail.clear()
+      const r2 = await run(db, undefined, NO_RPC, fakeGcs(st))
+      expect(r2.status).toBe(200)
+      expect((r2.body.live_photos as Live).purge).toMatchObject({ purged: 1, failed: 0 })
+      expect(q.final).toBe(true)
+      expect(String(q.not_before) > new Date(Date.now() + 7 * 86_400_000).toISOString(), 'lượt cuối dời sau ~8 ngày').toBe(true)
+      expect(db.rows('task_photo_purge_queue')).toHaveLength(1)
+
+      const r3 = await run(db, undefined, NO_RPC, fakeGcs(st))
+      expect((r3.body.live_photos as Live).purge.purged, 'chưa tới hạn lượt cuối ⇒ không làm gì').toBe(0)
+      const before3 = deletesOf(st).length
+
+      q.not_before = hoursAgo(1)
+      const r4 = await run(db, undefined, NO_RPC, fakeGcs(st))
+      expect(r4.status).toBe(200)
+      expect((r4.body.live_photos as Live).purge).toMatchObject({ purged: 1, failed: 0 })
+      expect(db.rows('task_photo_purge_queue'), 'lượt cuối xong ⇒ bỏ dòng').toEqual([])
+      expect(deletesOf(st).length - before3).toBe(2)
+
+      const r5 = await run(db, undefined, NO_RPC, fakeGcs(st))
+      expect((r5.body.live_photos as Live).purge.purged).toBe(0)
+      expect(deletesOf(st).length - before3, 'không xoá thêm').toBe(2)
+      expectOnlyPrivateDeletes(st)
+    })
+  })
+
+  test('ghi trạng thái dọn riêng tư hỏng (xếp lượt quét cuối / đánh dấu deleted_at): 500, không tính là xong, lượt sau hoàn tất', async () => {
+    test.skip(!isMerged(), 'chỉ có ở bản hợp nhất với TASK-CAMERA-1')
+    await withPrivateEnv(async () => {
+      for (const [table, op, code] of [['task_photo_purge_queue', 'insert', 'purge_queue_insert_failed'], ['task_uploaded_files', 'update', 'mark_deleted_failed']] as const) {
+        const db = new FakeDb(); const p = privateRow(`p-${op}`)
+        db.rows('task_uploaded_files').push(p)
+        const st = mkStore(p.path as string, p.thumbnail_path as string)
+        db.failOn = (c) => (c.table === table && c.op === op ? { code: '57014', message: 'qa' } : null)
+        const r1 = await run(db, undefined, claimFrom(db), fakeGcs(st))
+        expect(r1.status, code).toBe(500)
+        expect(r1.body.errors, code).toEqual([code])
+        expect(r1.body.live_photos as Live, code).toMatchObject({ deleted: 0, failed: 1 })
+        expect(p.deleted_at, code).toBeNull()
+        db.failOn = null
+        const r2 = await run(db, undefined, claimFrom(db), fakeGcs(st))
+        expect(r2.status, code).toBe(200)
+        expect((r2.body.live_photos as Live).deleted, code).toBe(1)
+        expect(typeof p.deleted_at, code).toBe('string')
+        // Lượt quét cuối xoá lại object đã mất (404 = xong) nên một dòng thừa trong hàng đợi vô hại; dòng ảnh chỉ đánh dấu một lần.
+        expect(db.rows('task_photo_purge_queue').length, code).toBe(op === 'insert' ? 1 : 2)
+        const r3 = await run(db, undefined, claimFrom(db), fakeGcs(st))
+        expect((r3.body.live_photos as Live).deleted, code).toBe(0)
+        expect(deletesOf(st).length, code).toBe(4)
+        expectOnlyPrivateDeletes(st)
+      }
+    })
+  })
+
+  test('ghi nhật ký riêng tư hỏng: 500 + mã, số đã dọn vẫn đúng; lượt sau không làm lại', async () => {
+    test.skip(!isMerged(), 'chỉ có ở bản hợp nhất với TASK-CAMERA-1')
+    await withPrivateEnv(async () => {
+      const db = new FakeDb(); const p = privateRow('p-log')
+      db.rows('task_uploaded_files').push(p)
+      const st = mkStore(p.path as string, p.thumbnail_path as string)
+      db.failOn = (c) => (c.table === 'task_logs' && c.op === 'insert' ? { code: '23514', message: 'qa: check failed with tasks/secret/path' } : null)
+      const r1 = await run(db, undefined, claimFrom(db), fakeGcs(st))
+      expect(r1.status).toBe(500)
+      expect(r1.body.errors).toEqual(['live_log_insert_failed'])
+      expect(r1.body.live_photos as Live).toMatchObject({ deleted: 1, failed: 0 })
+      expect(typeof p.deleted_at).toBe('string')
+      expect(db.rows('task_photo_purge_queue')).toHaveLength(1)
+      db.failOn = null
+      const r2 = await run(db, undefined, claimFrom(db), fakeGcs(st))
+      expect(r2.status).toBe(200)
+      expect((r2.body.live_photos as Live).deleted).toBe(0)
+      expect(deletesOf(st).length).toBe(2)
+      expectOnlyPrivateDeletes(st)
+    })
+  })
+
+  test('trước schema camera (không RPC, không bảng hàng đợi): 200, phần công khai vẫn thống kê, không gọi mạng', async () => {
+    test.skip(!isMerged(), 'chỉ có ở bản hợp nhất với TASK-CAMERA-1')
+    const db = new FakeDb(); db.missing = { task_uploaded_files: ['photo_policy', 'expires_at', 'discarded_at'] }
+    db.rows('task_uploaded_files').push(file())
+    db.failOn = (c) => (c.table === 'task_photo_purge_queue' && c.op === 'select' ? { code: 'PGRST205', message: 'no table' } : null)
+    const r = await run(db)
+    expect(r.status).toBe(200)
+    expect(r.body).toMatchObject({ ok: true, mode: 'stats', deleted: 0, public: { scanned: 1, eligible: 1 } })
+    expect(r.body.live_photos as Live).toMatchObject({ deleted: 0, skipped: 'no_rpc', purge: { purged: 0, skipped: 'no_table' } })
+    expectNothingDeleted(db, r)
+  })
+
+  test('quét chạm trần khi cả trang là ảnh riêng tư: vẫn ghi nhật ký báo chưa đầy đủ', async () => {
+    test.skip(!isMerged(), 'chỉ có ở bản hợp nhất với TASK-CAMERA-1')
+    const db = new FakeDb()
+    for (let i = 0; i < PUBLIC_SCAN_MAX_ROWS; i++) db.rows('task_uploaded_files').push(file({ bucket: 'gcs-private', path: `task-photos/${T1}/x${i}/o.jpg`, thumbnail_path: `task-photos/${T1}/x${i}/t.jpg` }))
+    const r = await run(db)
+    expect(r.status).toBe(200)
+    expect(r.body.public).toEqual({ scanned: 0, eligible: 0, skipped: {}, truncated: true })
+    const logs = db.rows('task_logs').filter((l) => l.action === 'cleanup_orphan_uploads') as { metadata: Row }[]
+    expect(logs).toHaveLength(1)
+    expect(logs[0].metadata).toMatchObject({ mode: 'stats', deleted: 0, scanned: 0, truncated: true })
+    expectNothingDeleted(db, r)
   })
 })

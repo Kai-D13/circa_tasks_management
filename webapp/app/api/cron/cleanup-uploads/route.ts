@@ -31,8 +31,8 @@ async function deletePrivateKeys(keys: (string | null)[]): Promise<boolean> {
     const results = await Promise.all(list.map((k) => deletePrivateObject(k)))
     return results.every(Boolean)
   } catch (e) {
-    // Không ghi object key (chứa ID task / ảnh) hay nội dung phản hồi vào log.
-    console.error('[cleanup-uploads] private delete:', e instanceof Error ? e.message : 'lỗi')
+    // Chỉ ghi loại lỗi: message của lỗi mạng / kho có thể chứa URL hoặc object key.
+    console.error('[cleanup-uploads] private delete:', e instanceof Error ? e.name : 'unknown')
     return false
   }
 }
@@ -47,7 +47,7 @@ async function drainPurgeQueue(): Promise<PurgeResult> {
   // PGRST205 / 42P01 = DB chưa có bảng (app chạy trước migration 134) ⇒ không có gì để dọn.
   if (error) {
     if (error.code === 'PGRST205' || error.code === '42P01') return { purged: 0, failed: 0, skipped: 'no_table', errors: [] }
-    console.error('[cleanup-uploads] purge queue query:', error.code ?? '', error.message)
+    console.error('[cleanup-uploads] purge queue query:', error.code ?? 'unknown')
     return { purged: 0, failed: 0, skipped: 'query_error', errors: ['purge_queue_query_failed'] }
   }
   const rows = (data ?? []) as { id: string; path: string; thumbnail_path: string | null; final: boolean }[]
@@ -63,14 +63,14 @@ async function drainPurgeQueue(): Promise<PurgeResult> {
   let dbFailed = 0
   if (finals.length > 0) {
     const { error: delErr } = await supabaseAdmin.from('task_photo_purge_queue').delete().in('id', finals)
-    if (delErr) { dbFailed += finals.length; errors.push('purge_queue_delete_failed'); console.error('[cleanup-uploads] purge queue delete:', delErr.message) }
+    if (delErr) { dbFailed += finals.length; errors.push('purge_queue_delete_failed'); console.error('[cleanup-uploads] purge queue delete:', delErr.code ?? 'unknown') }
   }
   if (firsts.length > 0) {
     const { error: updErr } = await supabaseAdmin
       .from('task_photo_purge_queue')
       .update({ final: true, not_before: new Date(Date.now() + LIVE_RESWEEP_DAYS * 86_400_000).toISOString() })
       .in('id', firsts)
-    if (updErr) { dbFailed += firsts.length; errors.push('purge_queue_reschedule_failed'); console.error('[cleanup-uploads] purge queue reschedule:', updErr.message) }
+    if (updErr) { dbFailed += firsts.length; errors.push('purge_queue_reschedule_failed'); console.error('[cleanup-uploads] purge queue reschedule:', updErr.code ?? 'unknown') }
   }
   const storageFailed = rows.length - finals.length - firsts.length
   if (storageFailed > 0) errors.push(`storage_delete_failed:${storageFailed}`)
@@ -85,7 +85,7 @@ async function cleanupLivePhotos(): Promise<LiveResult> {
   if (error) {
     // PGRST202 = DB chưa có hàm (app chạy trước migration 134) ⇒ không có gì để dọn, không phải lỗi.
     if (error.code === 'PGRST202') return { deleted: 0, failed: 0, skipped: 'no_rpc', errors: [] }
-    console.error('[cleanup-uploads] claim:', error.code ?? '', error.message)
+    console.error('[cleanup-uploads] claim:', error.code ?? 'unknown')
     return { deleted: 0, failed: 0, skipped: 'rpc_error', errors: ['claim_rpc_failed'] }
   }
   const rows = ((data ?? []) as { id: string; path: string | null; thumbnail_path: string | null }[]).filter((f) => !!f.path)
@@ -106,7 +106,7 @@ async function cleanupLivePhotos(): Promise<LiveResult> {
       not_before: new Date(Date.now() + LIVE_RESWEEP_DAYS * 86_400_000).toISOString(),
     })))
     if (qErr) {
-      console.error('[cleanup-uploads] queue final sweep:', qErr.message)
+      console.error('[cleanup-uploads] queue final sweep:', qErr.code ?? 'unknown')
       return { deleted: 0, failed: rows.length, skipped: 'queue_error', errors: [...errors, 'purge_queue_insert_failed'] }
     }
     const { error: dbErr } = await supabaseAdmin
@@ -116,7 +116,7 @@ async function cleanupLivePhotos(): Promise<LiveResult> {
       .is('linked_at', null)
     if (dbErr) {
       // Object đã xoá nhưng chưa ghi được deleted_at ⇒ lượt sau nhận lại các dòng này (xoá object lặp lại được) — báo lỗi, không tính là đã dọn.
-      console.error('[cleanup-uploads] mark private deleted:', dbErr.message)
+      console.error('[cleanup-uploads] mark private deleted:', dbErr.code ?? 'unknown')
       return { deleted: 0, failed: rows.length, skipped: 'mark_deleted_error', errors: [...errors, 'mark_deleted_failed'] }
     }
   }
@@ -142,7 +142,8 @@ export async function GET(request: NextRequest) {
   const scan = await scanPublicOrphanUploads()
   const summary = scan.ok ? { scanned: scan.scanned, eligible: scan.eligible, skipped: scan.skipped, truncated: scan.truncated } : null
   if (!scan.ok) errors.push(scan.error)
-  else if (scan.scanned > 0) {
+  else if (scan.scanned > 0 || scan.truncated) {
+    // Chạm trần (truncated) thì vẫn ghi để biết báo cáo chưa đầy đủ, kể cả khi trang đã quét toàn ảnh riêng tư.
     // Nhật ký chỉ mang số đếm, mã lý do và ID dòng (không có đường dẫn tệp, URL hay thông tin cá nhân).
     const { error: logErr } = await supabaseAdmin.from('task_logs').insert({
       task_id:  null,
@@ -161,7 +162,7 @@ export async function GET(request: NextRequest) {
   const live = { ...livePhotos, purge }
   const liveErrors = [...livePhotos.errors, ...purge.errors]
   if (livePhotos.deleted > 0 || livePhotos.failed > 0 || purge.purged > 0 || purge.failed > 0 || liveErrors.length > 0) {
-    await supabaseAdmin.from('task_logs').insert({
+    const { error: liveLogErr } = await supabaseAdmin.from('task_logs').insert({
       task_id:  null,
       action:   'cleanup_live_photos',
       user_id:  null,
@@ -171,6 +172,11 @@ export async function GET(request: NextRequest) {
         errors: liveErrors, grace_minutes: LIVE_GRACE_MINUTES, resweep_days: LIVE_RESWEEP_DAYS,
       },
     })
+    // Mất nhật ký đối soát ⇒ báo lỗi; số trong `live_photos` vẫn phản ánh đúng việc đã làm (object đã xoá không bị tính lại).
+    if (liveLogErr) {
+      console.error('[cleanup-uploads] live log insert:', liveLogErr.code ?? 'unknown')
+      liveErrors.push('live_log_insert_failed')
+    }
   }
   errors.push(...liveErrors)
 
