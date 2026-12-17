@@ -1,82 +1,40 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { supabaseAdmin } from '@/lib/supabase/admin'
-import { deleteObject } from '@/lib/storage/gcs'
+import { PUBLIC_SCAN_CUTOFF_HOURS, scanPublicOrphanUploads } from '@/lib/tasks/server/publicUploadScan'
 
 // GET /api/cron/cleanup-uploads
-// Deletes orphan uploads (unlinked after 24 h) from Storage and marks them deleted.
 // Called by Coolify Scheduled Tasks:
 //   wget -qO- -H "Authorization: Bearer $CRON_SECRET" http://localhost:3000/api/cron/cleanup-uploads
+//
+// TASK-UPLOAD-CLEANUP-1 (phương án A, PM 17/12/2026): ảnh task thường ở kho công khai chạy CHẾ ĐỘ THỐNG KÊ — route này
+// KHÔNG xoá object và KHÔNG ghi deleted_at. Nó xét các dòng chưa gắn kết quả quá 24 giờ, đếm theo lý do và ghi một dòng
+// nhật ký để đối soát. Lý do và điều kiện bật lại việc xoá: xem lib/tasks/server/publicUploadScan.ts.
+// Phản hồi: kiểm xong (kể cả có dòng bị bỏ qua) ⇒ 200; truy vấn / ghi nhật ký hỏng ⇒ `ok: false` + `errors` + HTTP 500.
 export async function GET(request: NextRequest) {
   const secret = request.headers.get('authorization')?.replace('Bearer ', '')
   if (!secret || secret !== process.env.CRON_SECRET) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   }
 
-  const cutoff = new Date(Date.now() - 24 * 3600 * 1000).toISOString()
-
-  const { data: orphans, error: fetchErr } = await supabaseAdmin
-    .from('task_uploaded_files')
-    .select('id, path, thumbnail_path, bucket')
-    .is('linked_at', null)
-    .is('deleted_at', null)
-    .lt('created_at', cutoff)
-    .limit(200)
-
-  if (fetchErr) {
-    return NextResponse.json({ error: fetchErr.message }, { status: 500 })
+  const scan = await scanPublicOrphanUploads()
+  if (!scan.ok) {
+    return NextResponse.json({ ok: false, mode: 'stats', deleted: 0, errors: [scan.error] }, { status: 500 })
   }
 
-  const count = orphans?.length ?? 0
-  if (count === 0) {
-    return NextResponse.json({ ok: true, deleted: 0 })
-  }
-
-  // Split by provider — GCS rows (bucket='gcs') delete via the GCS API; the rest
-  // (default 'task-uploads') via Supabase Storage.
-  type Orphan = { id: string; path: string | null; thumbnail_path: string | null; bucket: string | null }
-  const rows = (orphans ?? []) as Orphan[]
-  const gcsRows = rows.filter((f) => f.bucket === 'gcs')
-  const supaRows = rows.filter((f) => f.bucket !== 'gcs')
-  const deletedIds: string[] = []
-
-  // Supabase: bulk remove; abort on error so rows stay queryable for retry.
-  const supaPaths = supaRows.flatMap((f) => [f.path, f.thumbnail_path].filter((p): p is string => !!p))
-  if (supaPaths.length > 0) {
-    const { error: storageErr } = await supabaseAdmin.storage.from('task-uploads').remove(supaPaths)
-    if (storageErr) {
-      console.error('[cleanup-uploads] storage.remove:', storageErr.message)
-      return NextResponse.json({ error: 'Storage delete failed; will retry next run' }, { status: 500 })
-    }
-  }
-  deletedIds.push(...supaRows.map((f) => f.id))
-
-  // GCS: delete each object; mark a row deleted only if all its keys are gone
-  // (deleteObject returns true on 404 → idempotent). Failures retry next run.
-  for (const f of gcsRows) {
-    const keys = [f.path, f.thumbnail_path].filter((p): p is string => !!p)
-    try {
-      const results = await Promise.all(keys.map((k) => deleteObject(k)))
-      if (results.every(Boolean)) deletedIds.push(f.id)
-    } catch (e) {
-      console.error('[cleanup-uploads] gcs delete:', e instanceof Error ? e.message : e)
+  const summary = { scanned: scan.scanned, eligible: scan.eligible, skipped: scan.skipped, truncated: scan.truncated }
+  if (scan.scanned > 0) {
+    // Nhật ký chỉ mang số đếm, mã lý do và ID dòng (không có đường dẫn tệp, URL hay thông tin cá nhân).
+    const { error: logErr } = await supabaseAdmin.from('task_logs').insert({
+      task_id:  null,
+      action:   'cleanup_orphan_uploads',
+      user_id:  null,
+      metadata: { mode: 'stats', deleted: 0, ...summary, held: scan.held, cutoff_hours: PUBLIC_SCAN_CUTOFF_HOURS, ran_at: new Date().toISOString() },
+    })
+    if (logErr) {
+      console.error('[cleanup-uploads] log insert:', logErr.code ?? 'unknown')
+      return NextResponse.json({ ok: false, mode: 'stats', deleted: 0, errors: ['log_insert_failed'], public: summary }, { status: 500 })
     }
   }
 
-  const now = new Date().toISOString()
-  if (deletedIds.length > 0) {
-    const { error: dbErr } = await supabaseAdmin
-      .from('task_uploaded_files')
-      .update({ deleted_at: now })
-      .in('id', deletedIds)
-    if (dbErr) console.error('[cleanup-uploads] mark deleted:', dbErr.message)
-  }
-
-  await supabaseAdmin.from('task_logs').insert({
-    task_id:  null,
-    action:   'cleanup_orphan_uploads',
-    user_id:  null,
-    metadata: { deleted: deletedIds.length, supabase: supaRows.length, gcs: gcsRows.length, cutoff_hours: 24, ran_at: now },
-  })
-
-  return NextResponse.json({ ok: true, deleted: deletedIds.length })
+  return NextResponse.json({ ok: true, mode: 'stats', deleted: 0, public: summary })
 }
