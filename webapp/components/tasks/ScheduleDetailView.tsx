@@ -7,6 +7,8 @@ import { TagBadge, type TagHue } from '@/components/ds/TagBadge'
 import { ScheduleActions } from '@/components/tasks/ScheduleActions'
 import { ShareScheduleDialog, type ScheduleCollaboratorRow } from '@/components/tasks/ShareScheduleDialog'
 import { RichText } from '@/components/tasks/RichText'
+import { SchedulePhotoPolicyToggle } from '@/components/tasks/SchedulePhotoPolicyToggle'
+import type { PhotoPolicy } from '@/lib/tasks/photoPolicy'
 import { TaskStatusBadge } from '@/components/tasks/TaskStatusBadge'
 import { TaskPriorityBadge } from '@/components/tasks/TaskPriorityBadge'
 import { CalendarClock, ChevronRight, Store } from 'lucide-react'
@@ -95,6 +97,11 @@ export type ScheduleDetailViewProps = {
   adminOptions: { value: string; label: string; description?: string }[]
   myCollabError: boolean
   shareDataError: boolean
+  /**
+   * TASK-CAMERA-1: yêu cầu ảnh chụp trực tiếp của lịch. Không truyền (fixture catalog, DB chưa có cột) ⇒ không hiện gì.
+   * `canChange` = chủ lịch / super; `canEnable` = cờ tính năng đang bật.
+   */
+  photo?: { policy: PhotoPolicy; canChange: boolean; canEnable: boolean } | null
 }
 
 // Cặp nhãn–giá trị của "Cấu hình lịch" (dl 2 cột như artboard: nhãn 1fr, giá trị 1.4fr).
@@ -134,7 +141,7 @@ export function ScheduleDetailErrorView({ message }: { message: string }) {
 
 export function ScheduleDetailView({
   scheduleId, data, runs, runsError, recentTasks, recentTasksError,
-  isOwner, isEditorCollaborator, collaborators, adminOptions, myCollabError, shareDataError,
+  isOwner, isEditorCollaborator, collaborators, adminOptions, myCollabError, shareDataError, photo,
 }: ScheduleDetailViewProps) {
   const { config } = data
 
@@ -253,6 +260,11 @@ export function ScheduleDetailView({
                   ) : '—'}
                 </Field>
               </div>
+              {photo && config?.required_outputs?.includes('image') && (
+                <Field label="Ảnh kết quả">
+                  <SchedulePhotoPolicyToggle scheduleId={scheduleId} policy={photo.policy} canChange={photo.canChange} canEnable={photo.canEnable} />
+                </Field>
+              )}
               {config?.description && (
                 <Field label="Mô tả">
                   <RichText value={config.description} className="text-[14px] leading-[1.6]" />

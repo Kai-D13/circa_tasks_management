@@ -7,13 +7,16 @@ import { createClient } from '@/lib/supabase/server'
 import { supabaseAdmin } from '@/lib/supabase/admin'
 import { computeNextRunAt } from '@/lib/recurring'
 import { enqueueTaskCreated } from '@/lib/teams/notifyTaskCreated'
-import { canAdminManageOwn, getSmStoreIds, smHasStore } from '@/lib/authz'
+import { canAdminManageOwn, getSmStoreIds, isSuperAdminEmail, smHasStore } from '@/lib/authz'
 import { CYCLE_COUNT_DEPT_ID } from '@/lib/inventory/constants'
 import { publicStorageUrl } from '@/lib/storage/publicUrl'
 import { sanitizeRichText } from '@/lib/richtext/sanitize'
 import { assertOsStoreIds } from '@/lib/stores/assertOsStore'
 import { ARCHIVE_DISABLED_MESSAGE, runArchiveRpc, type ArchiveAction, type ArchiveResult } from '@/lib/tasks/archiveRpc'
-import { isTasksArchiveRpcEnabled } from '@/lib/tasks/flags'
+import { isTasksArchiveRpcEnabled, isTasksLivePhotoEnabled } from '@/lib/tasks/flags'
+import { isLivePhotoPolicy, isPhotoPolicy, liveOutputProblem, photoPolicyConfigError, type PhotoPolicy } from '@/lib/tasks/photoPolicy'
+import { TASK_RESULT_PUBLIC_BASE } from '@/lib/tasks/server/livePhoto'
+import { isPrivateStorageReady } from '@/lib/storage/gcsPrivate'
 import {
   canCreateTask, smVisibilityAllowed, validateSmStaffSelection, validateSmStoreScope,
 } from '@/lib/tasks/smScope'
@@ -431,7 +434,8 @@ export async function updateTask(taskId: string, formData: FormData) {
   if (attachErrU) return { error: attachErrU }
 
   // Merge with existing input_data to preserve bulk-import rows
-  const { data: existingTask } = await supabase.from('tasks').select('input_data, assigned_to, title').eq('id', taskId).single()
+  // select('*'): cột photo_policy chỉ có sau migration 134 — không gọi tên cột để app chạy được trước migration.
+  const { data: existingTask } = await supabase.from('tasks').select('*').eq('id', taskId).single()
   const prevTask = existingTask
   const existingInputData = (existingTask?.input_data as Record<string, unknown>) ?? {}
   const newInputData = {
@@ -440,17 +444,27 @@ export async function updateTask(taskId: string, formData: FormData) {
     links: inputLinks,
   }
 
+  // TASK-CAMERA-1: task yêu cầu ảnh chụp trực tiếp ghi tên nhà thuốc được giao lên ảnh ⇒ form khoá ô cửa hàng + kết quả Ảnh;
+  // server GIỮ giá trị cũ dù request gửi gì (trigger 134 vẫn chặn ở DB nếu có đường ghi khác).
+  const liveTask = isLivePhotoPolicy((existingTask as { photo_policy?: string | null } | null)?.photo_policy)
+  const storeIdForWrite = liveTask
+    ? ((existingTask as { store_id?: string | null } | null)?.store_id ?? null)
+    : (formData.get('store_id') as string || null)
+  const outputsForWrite: RequiredOutput[] = liveTask && !requiredOutputsRaw.includes('image')
+    ? [...requiredOutputsRaw, 'image']
+    : requiredOutputsRaw
+
   const { error } = await supabase.from('tasks').update({
     title:            formData.get('title') as string,
     description:      sanitizeRichText(formData.get('description') as string) || null,
     category:         (formData.get('category') as TaskCategory) || 'other',
     priority:         formData.get('priority') as TaskPriority,
     visibility:       formData.get('visibility') as TaskVisibility,
-    store_id:         formData.get('store_id') as string || null,
+    store_id:         storeIdForWrite,
     assigned_to:      assignedTo,
     start_date:       formData.get('start_date') as string || null,
     deadline:         formData.get('deadline') as string || null,
-    required_outputs: requiredOutputsRaw,
+    required_outputs: outputsForWrite,
     input_data:       newInputData,
   }).eq('id', taskId)
 
@@ -748,7 +762,7 @@ export async function submitTask(
   // with a result but not 'done'.
   const { data: task } = await supabase
     .from('tasks')
-    .select('created_by, title, required_outputs, assignment_mode')
+    .select('*')   // gồm photo_policy khi DB đã có migration 134; không gọi tên cột để chạy được trước migration
     .eq('id', taskId)
     .single()
 
@@ -776,6 +790,14 @@ export async function submitTask(
     return { error: `Vui lòng nộp đủ: ${missing.map((t) => OUTPUT_LABEL_VN[t] ?? t).join(', ')}` }
   }
 
+  // TASK-CAMERA-1 (CAM-05): task yêu cầu ảnh trực tiếp chỉ nhận đúng các đầu ra của task; ghi chú có nội dung; file / video phải
+  // là tham chiếu do ứng dụng cấp cho đúng task + loại (không đưa ảnh thư viện qua ô khác, không URL tuỳ ý). Báo sớm ở đây;
+  // rpc_submit_task_result kiểm lại toàn bộ dưới khoá task (gọi thẳng RPC cũng không qua được).
+  if (isLivePhotoPolicy((task as { photo_policy?: string | null }).photo_policy)) {
+    const problem = liveOutputProblem(requiredOutputs, outputData, taskId, TASK_RESULT_PUBLIC_BASE)
+    if (problem) return { error: problem }
+  }
+
   // Atomic core: validates submitter/role/store, blocks duplicates under a row
   // lock, inserts the result, flips the task to done, writes the status event + log.
   const { data: rpcData, error: rpcError } = await supabase.rpc('rpc_submit_task_result', {
@@ -793,6 +815,8 @@ export async function submitTask(
 
   // Link tracked upload metadata rows to this result. fileId is stored in each
   // ImageAttachment by MultiImageUpload (Batch D+). A link failure must not block.
+  // TASK-CAMERA-1: với task 'live_geo_v1', rpc_submit_task_result đã kiểm + liên kết đủ ảnh TRONG giao dịch nộp (linked_at đã
+  // có) ⇒ câu UPDATE dưới khớp 0 dòng; giữ nguyên cho ảnh thường.
   const imageAtts = (outputData['image'] as Array<{ fileId?: string }> | undefined) ?? []
   const fileIds = imageAtts.map((a) => a.fileId).filter((id): id is string => !!id)
   if (resultId && fileIds.length > 0) {
@@ -1779,6 +1803,7 @@ export async function createTaskSchedule(data: {
   deadlineOffsetHours: number
   storeIds: string[]
   assignmentMode?: 'store' | 'staff_all'   // 'staff_all' = one task per pharmacist per store, each run
+  photoPolicy?: PhotoPolicy                // TASK-CAMERA-1: 'live_geo_v1' = ảnh phải chụp trực tiếp kèm giờ + vị trí
 }) {
   const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
@@ -1812,6 +1837,17 @@ export async function createTaskSchedule(data: {
   // FS/OS isolation (mig 076): a recurring schedule must not target an FS store.
   const osErrSched = await assertOsStoreIds(uniqueStoreIds, { requireActive: true })
   if (osErrSched) return { error: osErrSched }
+
+  // TASK-CAMERA-1 (CAM-01): kiểm TRƯỚC khi tạo bất cứ thứ gì — cờ, kho ảnh riêng tư, có output Ảnh. Cửa hàng đích đã được
+  // assertOsStoreIds xác nhận là OS đang hoạt động. Không cần toạ độ cửa hàng (phạm vi r2.1).
+  const wantLivePhoto = data.photoPolicy === 'live_geo_v1'
+  if (data.photoPolicy !== undefined && !isPhotoPolicy(data.photoPolicy)) return { error: 'Giá trị yêu cầu ảnh không hợp lệ' }
+  if (wantLivePhoto) {
+    if (!isTasksLivePhotoEnabled()) return { error: 'Chức năng chụp ảnh trực tiếp chưa được bật' }
+    if (!isPrivateStorageReady()) return { error: 'Kho ảnh riêng tư chưa được cấu hình — chưa bật được yêu cầu chụp trực tiếp, vui lòng báo quản trị' }
+    const cfgErr = photoPolicyConfigError('live_geo_v1', data.requiredOutputs)
+    if (cfgErr) return { error: cfgErr }
+  }
 
   // 1. Create template
   const config = {
@@ -1853,6 +1889,9 @@ export async function createTaskSchedule(data: {
       end_date:              data.endDate,
       deadline_offset_hours: data.deadlineOffsetHours,
       next_run_at:           nextRunAt,
+      // CAM-01: lịch yêu cầu ảnh trực tiếp được tạo ở trạng thái TẠM DỪNG; chỉ chạy khi bước 4b bật yêu cầu thành công (cùng một
+      // câu UPDATE trong RPC). Hỏng giữa chừng ⇒ không bao giờ có lịch "thường" chạy thay.
+      ...(wantLivePhoto ? { is_active: false } : {}),
     })
     .select('id')
     .single()
@@ -1872,6 +1911,25 @@ export async function createTaskSchedule(data: {
     return { error: storesError.message }
   }
 
+  // 4b. TASK-CAMERA-1 (CAM-01): bật yêu cầu + kích hoạt lịch trong MỘT câu lệnh của rpc_set_schedule_photo_policy (chỉ
+  // service_role gọi được; quyền chủ lịch / super đã xác thực ở trên được truyền qua p_actor, RPC kiểm lại vai + chủ lịch). RPC
+  // từ chối hoặc lỗi ⇒ gỡ toàn bộ lịch vừa tạo — lịch còn đang tạm dừng nên cron chưa hề đọc tới.
+  if (wantLivePhoto) {
+    const { data: polData, error: polError } = await supabaseAdmin.rpc('rpc_set_schedule_photo_policy', {
+      p_actor: user.id, p_actor_is_super: isSuperAdminEmail(user.email), p_schedule_id: schedule.id,
+      p_policy: 'live_geo_v1', p_activate: true,
+    })
+    const pol = polData as { success?: boolean; error?: string } | null
+    if (polError || !pol?.success) {
+      if (polError) console.error('[schedule photo policy]', polError.code ?? '', polError.message)
+      await supabase.from('task_templates').delete().eq('id', template.id)
+      // Phiên người dùng không xoá được (RLS / mạng) ⇒ xoá bằng service role: không để lại lịch tạm dừng mồ côi.
+      const { error: cleanupErr } = await supabaseAdmin.from('task_templates').delete().eq('id', template.id)
+      if (cleanupErr) console.error('[schedule photo policy] cleanup', cleanupErr.message)
+      return { error: pol?.error ?? 'Không bật được yêu cầu chụp ảnh trực tiếp — lịch chưa được tạo' }
+    }
+  }
+
   // 5. Audit log (no task_id — schedule-level event)
   await supabase.from('task_logs').insert({
     task_id:  null,
@@ -1884,12 +1942,46 @@ export async function createTaskSchedule(data: {
       frequency:       data.frequency,
       store_count:     uniqueStoreIds.length,
       assignment_mode: assignmentMode,
+      ...(wantLivePhoto ? { photo_policy: 'live_geo_v1' } : {}),
     },
   })
 
   revalidatePath('/tasks')
   revalidatePath('/tasks/schedules')
   return { success: true, scheduleId: schedule.id }
+}
+
+// TASK-CAMERA-1 (Q-242, mig 134) — bật / tắt "Yêu cầu chụp trực tiếp kèm thời gian và vị trí" của một lịch. RPC chỉ cấp cho
+// service_role: action này xác thực phiên rồi truyền người gọi (p_actor) + kết quả allowlist super của app; RPC tự kiểm vai admin,
+// chủ lịch (cộng tác viên giữ đúng quyền hiện hành, không đổi được), điều kiện (mẫu có output Ảnh, có cửa hàng OS đang hoạt động)
+// và ghi nhật ký ai đổi / trước / sau. Áp dụng từ lượt tạo task tiếp theo; task đã sinh giữ yêu cầu đã ghim.
+// Cờ tắt hoặc kho riêng tư chưa cấu hình: không BẬT được, vẫn TẮT được.
+export async function setSchedulePhotoPolicy(scheduleId: string, policy: string): Promise<
+  | { success: true; photoPolicy: PhotoPolicy; unchanged: boolean }
+  | { error: string; code?: string }
+> {
+  const supabase = await createClient()
+  const { data: { user } } = await supabase.auth.getUser()
+  if (!user) return { error: 'Not authenticated' }
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(scheduleId))) return { error: 'Lịch không tồn tại' }
+  if (!isPhotoPolicy(policy)) return { error: 'Giá trị yêu cầu ảnh không hợp lệ' }
+  if (policy === 'live_geo_v1') {
+    if (!isTasksLivePhotoEnabled()) return { error: 'Chức năng chụp ảnh trực tiếp chưa được bật', code: 'FLAG_OFF' }
+    if (!isPrivateStorageReady()) return { error: 'Kho ảnh riêng tư chưa được cấu hình — vui lòng báo quản trị', code: 'STORAGE_CONFIG' }
+  }
+
+  const { data, error } = await supabaseAdmin.rpc('rpc_set_schedule_photo_policy', {
+    p_actor: user.id, p_actor_is_super: isSuperAdminEmail(user.email), p_schedule_id: scheduleId, p_policy: policy, p_activate: false,
+  })
+  if (error) {
+    console.error('[schedule photo policy]', error.code ?? '', error.message)
+    return { error: 'Không lưu được yêu cầu ảnh — vui lòng thử lại' }
+  }
+  const rpc = data as { success?: boolean; unchanged?: boolean; error?: string; code?: string } | null
+  if (!rpc?.success) return { error: rpc?.error ?? 'Không lưu được yêu cầu ảnh', code: rpc?.code }
+  revalidatePath('/tasks/schedules')
+  revalidatePath(`/tasks/schedules/${scheduleId}`)
+  return { success: true, photoPolicy: policy, unchanged: rpc.unchanged === true }
 }
 
 export async function pauseSchedule(scheduleId: string) {

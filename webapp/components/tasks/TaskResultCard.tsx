@@ -8,8 +8,12 @@ import {
   DialogTitle,
   DialogTrigger,
 } from '@/components/ui/dialog'
+import { StatusBadge } from '@/components/ds/StatusBadge'
 import { formatShiftTime } from '@/lib/dateUtils'
-import { Eye, X, ChevronLeft, ChevronRight } from 'lucide-react'
+import {
+  formatAccuracy, formatStampTime, isLivePhotoPolicy,
+} from '@/lib/tasks/photoPolicy'
+import { Download, Eye, Maximize2, X, ChevronLeft, ChevronRight } from 'lucide-react'
 
 export const OUTPUT_LABEL: Record<string, string> = {
   image: 'Ảnh',
@@ -37,7 +41,49 @@ export interface TaskResult {
 }
 
 // ── Image attachment shape (Batch 5C+: has thumbnailUrl; pre-5C: only url) ──
-interface ImgAtt { url: string; thumbnailUrl?: string; name: string }
+// TASK-CAMERA-1: ảnh chụp trực tiếp có thêm `live` — metadata do SERVER ghi lúc nhận ảnh (rpc_submit_task_result dựng lại mảng,
+// không lấy từ client). Dữ liệu cũ không có `live` ⇒ hiển thị như trước. Phạm vi r2.1: không có trạng thái gần / xa hay khoảng
+// cách — vị trí máy chỉ nằm trên ảnh (dấu in), metadata chỉ có giờ chụp và sai số do máy báo.
+interface ImgAtt {
+  url: string
+  thumbnailUrl?: string
+  name: string
+  live?: {
+    policy?: string
+    accuracyM?: number
+    capturedAt?: string
+    receivedAt?: string
+  }
+}
+
+interface LiveInfo { accuracyM: number | null; capturedAtMs: number | null }
+
+function liveInfo(att: ImgAtt | null | undefined): LiveInfo | null {
+  const l = att?.live
+  if (!l || typeof l !== 'object' || !isLivePhotoPolicy(l.policy)) return null
+  const t = l.capturedAt ? Date.parse(l.capturedAt) : NaN
+  return {
+    accuracyM: typeof l.accuracyM === 'number' && Number.isFinite(l.accuracyM) ? l.accuracyM : null,
+    capturedAtMs: Number.isFinite(t) ? t : null,
+  }
+}
+
+/** Ảnh trực tiếp đọc qua route có kiểm quyền của app; `dl=1` ⇒ tải JPEG có dấu về máy. */
+function downloadHref(url: string): string {
+  return `${url}${url.includes('?') ? '&' : '?'}dl=1`
+}
+
+function LiveMeta({ info, className }: { info: LiveInfo; className?: string }) {
+  return (
+    <div className={className}>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <StatusBadge tone="info" size="sm">Chụp trực tiếp</StatusBadge>
+        {info.accuracyM !== null && <span className="text-xs">Sai số vị trí {formatAccuracy(info.accuracyM)}</span>}
+      </div>
+      {info.capturedAtMs !== null && <p className="mt-0.5 text-xs opacity-80">Chụp {formatStampTime(info.capturedAtMs)}</p>}
+    </div>
+  )
+}
 
 // ── Lightbox ─────────────────────────────────────────────────────────────────
 function ImageLightbox({ images, initial, onClose }: {
@@ -47,6 +93,7 @@ function ImageLightbox({ images, initial, onClose }: {
 }) {
   const [idx, setIdx] = useState(initial)
   const img = images[idx]
+  const info = liveInfo(img)
 
   return (
     <div
@@ -82,7 +129,7 @@ function ImageLightbox({ images, initial, onClose }: {
         src={img.url}
         alt={img.name}
         onClick={(e) => e.stopPropagation()}
-        className="max-h-[90vh] max-w-[90vw] object-contain rounded shadow-2xl"
+        className={`${info ? 'max-h-[78vh]' : 'max-h-[90vh]'} max-w-[90vw] object-contain rounded shadow-2xl`}
       />
 
       {/* Next */}
@@ -95,6 +142,34 @@ function ImageLightbox({ images, initial, onClose }: {
         >
           <ChevronRight className="h-7 w-7" />
         </button>
+      )}
+
+      {/* TASK-CAMERA-1: giờ chụp + sai số + tải JPEG có dấu của ảnh đang xem */}
+      {info && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          data-testid="live-photo-lightbox-meta"
+          className="absolute inset-x-0 bottom-9 flex flex-wrap items-center justify-center gap-x-4 gap-y-1 px-4 text-white"
+        >
+          <LiveMeta info={info} />
+          <span className="flex items-center gap-2">
+            {/* Mở tab riêng để xem đủ độ phân giải (đọc rõ dấu in) — vẫn qua route kiểm quyền của app. */}
+            <a
+              href={img.url}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex min-h-[44px] items-center gap-1.5 rounded bg-white/15 px-3 text-[13px] font-medium hover:bg-white/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+            >
+              <Maximize2 aria-hidden="true" className="size-4" /> Mở cỡ đầy đủ
+            </a>
+            <a
+              href={downloadHref(img.url)}
+              className="inline-flex min-h-[44px] items-center gap-1.5 rounded bg-white/15 px-3 text-[13px] font-medium hover:bg-white/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+            >
+              <Download aria-hidden="true" className="size-4" /> Tải ảnh
+            </a>
+          </span>
+        </div>
       )}
 
       {/* Counter */}
@@ -114,6 +189,49 @@ function ImageOutput({ val }: { val: unknown }) {
   // New format: array of attachment objects
   if (Array.isArray(val) && val.length > 0) {
     const imgs = val as ImgAtt[]
+
+    // TASK-CAMERA-1: có ảnh trực tiếp ⇒ mỗi ảnh một dòng kèm giờ chụp, sai số và nút tải ảnh có dấu.
+    if (imgs.some((a) => liveInfo(a))) {
+      return (
+        <>
+          <p className="text-xs text-muted-foreground" data-testid="live-photo-note">
+            Giờ chụp, vị trí máy và nhà thuốc được giao in ngay trên ảnh — mở hoặc tải ảnh để xem. Vị trí là ước lượng của thiết bị; tên nhà thuốc là nơi task được giao, không xác nhận người chụp có mặt tại đó.
+          </p>
+          <ul className="space-y-2">
+            {imgs.map((att, i) => {
+              const info = liveInfo(att)
+              return (
+                <li key={i} className="flex items-center gap-3 rounded-md border p-2" data-testid="live-photo-row">
+                  <button
+                    type="button"
+                    onClick={() => setLightbox(i)}
+                    aria-label={`Xem ảnh ${i + 1}`}
+                    className="size-20 shrink-0 overflow-hidden rounded border bg-muted hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src={att.thumbnailUrl ?? att.url} alt={att.name} className="h-full w-full object-cover" loading="lazy" />
+                  </button>
+                  <div className="min-w-0 flex-1">
+                    {info ? <LiveMeta info={info} className="text-foreground" /> : <p className="text-xs text-muted-foreground">Ảnh không có dữ liệu chụp trực tiếp</p>}
+                  </div>
+                  <a
+                    href={downloadHref(att.url)}
+                    aria-label={`Tải ảnh ${i + 1}`}
+                    className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <Download aria-hidden="true" className="size-4" />
+                  </a>
+                </li>
+              )
+            })}
+          </ul>
+          {lightbox !== null && (
+            <ImageLightbox images={imgs} initial={lightbox} onClose={() => setLightbox(null)} />
+          )}
+        </>
+      )
+    }
+
     return (
       <>
         <div className="grid grid-cols-3 gap-1.5">
@@ -184,13 +302,25 @@ function OutputItem({ outputKey, val }: { outputKey: string; val: unknown }) {
   return <p className="text-sm whitespace-pre-wrap leading-relaxed">{val}</p>
 }
 
+function withoutLiveMeta(output: Record<string, unknown>): Record<string, unknown> {
+  const img = output['image']
+  if (!Array.isArray(img) || !img.some((a) => a && typeof a === 'object' && 'live' in a)) return output
+  return { ...output, image: img.map((a) => { if (!a || typeof a !== 'object') return a; const { live: _drop, ...rest } = a as Record<string, unknown>; void _drop; return rest }) }
+}
+
 function imageCount(val: unknown): number {
   if (Array.isArray(val)) return val.length
   if (typeof val === 'string' && val) return 1
   return 0
 }
 
-export function TaskResultCard({ result }: { result: TaskResult }) {
+/**
+ * `live`: task ghim `photo_policy = live_geo_v1` (server biết) ⇒ mảng ảnh do rpc_submit_task_result dựng lại từ dòng đã xác minh.
+ * Task thường thì `output_data` là dữ liệu client gửi — KHÔNG tin trường `live` trong đó (gỡ trước khi hiển thị), nếu không người
+ * nộp có thể tự gắn nhãn "Chụp trực tiếp" cho ảnh thường.
+ */
+export function TaskResultCard({ result: rawResult, live = false }: { result: TaskResult; live?: boolean }) {
+  const result: TaskResult = live ? rawResult : { ...rawResult, output_data: withoutLiveMeta(rawResult.output_data) }
   const outputKeys = Object.keys(result.output_data)
 
   // Ưu tiên hiển thị người thực hiện thật; fallback về tài khoản submit
@@ -200,6 +330,10 @@ export function TaskResultCard({ result }: { result: TaskResult }) {
     result.performed_by &&
     result.submitted_by &&
     result.performed_by !== result.submitted_by
+
+  // TASK-CAMERA-1: kết quả có ảnh chụp trực tiếp ⇒ ghi rõ giờ nộp là giờ máy chủ, giờ chụp in trên từng ảnh.
+  const rawImages = result.output_data['image']
+  const isLiveResult = Array.isArray(rawImages) && (rawImages as ImgAtt[]).some((a) => !!liveInfo(a))
 
   return (
     <Dialog>
@@ -240,7 +374,9 @@ export function TaskResultCard({ result }: { result: TaskResult }) {
         </DialogHeader>
 
         <div className="-mt-2 space-y-0.5">
-          <p className="text-xs text-muted-foreground">{formatShiftTime(result.submitted_at)}</p>
+          <p className="text-xs text-muted-foreground">
+            {isLiveResult ? `${formatShiftTime(result.submitted_at)} (giờ máy chủ ghi) · giờ chụp in trên từng ảnh` : formatShiftTime(result.submitted_at)}
+          </p>
           {showSubmitAccount && (
             <p className="text-xs text-muted-foreground">
               Tài khoản nộp: <span className="text-foreground">{result.submitter_name}</span>
