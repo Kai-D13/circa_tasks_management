@@ -9,6 +9,8 @@ import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { FileUploadInput } from '@/components/tasks/FileUploadInput'
 import { MultiImageUpload, type ImageAttachment } from '@/components/tasks/MultiImageUpload'
+import type { LivePhotoContext } from '@/components/tasks/TaskCameraDialog'
+import type { LivePhotoApi } from '@/lib/tasks/livePhotoClient'
 import { RequiredOutput, UserRole } from '@/types'
 
 interface Props {
@@ -17,6 +19,14 @@ interface Props {
   role?: UserRole
   isStoreLevelTask?: boolean
   storeStaff?: { id: string; full_name: string }[]
+  /**
+   * TASK-CAMERA-1: task ghim `photo_policy = live_geo_v1` ⇒ ảnh kết quả phải chụp trực tiếp trong app kèm giờ + vị trí. Server
+   * (rpc_submit_task_result) là nơi quyết định; prop này chỉ đổi giao diện nguồn ảnh và nội dung gửi (chỉ ID ảnh).
+   */
+  livePhoto?: LivePhotoContext | null
+  /** Fixture / test: thay lời gọi server của luồng chụp và hành động nộp (0 request ghi). */
+  livePhotoApi?: LivePhotoApi
+  submitAction?: typeof submitTask
 }
 
 const OUTPUT_LABEL: Record<RequiredOutput, string> = {
@@ -26,13 +36,18 @@ const OUTPUT_LABEL: Record<RequiredOutput, string> = {
   file:  'File đính kèm',
 }
 
-export function TaskSubmitForm({ taskId, requiredOutputs, role, isStoreLevelTask, storeStaff }: Props) {
+export function TaskSubmitForm({ taskId, requiredOutputs, role, isStoreLevelTask, storeStaff, livePhoto, livePhotoApi, submitAction }: Props) {
   const [pending, startTransition] = useTransition()
   const [strOutputs, setStrOutputs] = useState<Record<string, string>>({})
   const [images, setImages] = useState<ImageAttachment[]>([])
   const [performedBy, setPerformedBy] = useState<string>('')
+  // Chụp trực tiếp: còn ảnh đang tải hoặc lỗi chưa thử lại / xoá ⇒ khoá Nộp (không tự nộp thiếu ảnh).
+  const [photosBusy, setPhotosBusy] = useState(false)
+  const isLive = !!livePhoto
 
-  const outputList = requiredOutputs.length > 0 ? requiredOutputs : (['text'] as RequiredOutput[])
+  const baseOutputs = requiredOutputs.length > 0 ? requiredOutputs : (['text'] as RequiredOutput[])
+  // Task ảnh trực tiếp luôn cần ô Ảnh (DB đã chặn bật yêu cầu khi thiếu output Ảnh; đây là lưới an toàn cho dữ liệu lạ).
+  const outputList = isLive && !baseOutputs.includes('image') ? [...baseOutputs, 'image' as RequiredOutput] : baseOutputs
   const needsImage = outputList.includes('image')
 
   // Store Manager submit store-level task → phải chọn staff thực hiện
@@ -55,8 +70,12 @@ export function TaskSubmitForm({ taskId, requiredOutputs, role, isStoreLevelTask
       toast.error(`Vui lòng điền đầy đủ: ${missingStr.map((t) => OUTPUT_LABEL[t]).join(', ')}`)
       return
     }
+    if (isLive && photosBusy) {
+      toast.error('Còn ảnh đang tải hoặc bị lỗi — chờ tải xong, thử lại hoặc xoá ảnh lỗi rồi nộp')
+      return
+    }
     if (needsImage && images.length === 0) {
-      toast.error('Vui lòng nộp ít nhất 1 ảnh')
+      toast.error(isLive ? 'Vui lòng chụp ít nhất 1 ảnh có vị trí' : 'Vui lòng nộp ít nhất 1 ảnh')
       return
     }
     if (requiresPerformer && !performedBy) {
@@ -65,10 +84,12 @@ export function TaskSubmitForm({ taskId, requiredOutputs, role, isStoreLevelTask
     }
 
     const outputData: Record<string, unknown> = { ...strOutputs }
-    if (needsImage) outputData['image'] = images
+    // Đóng băng danh sách tại lúc bấm Nộp. Ảnh trực tiếp chỉ gửi ID — server dựng lại từ dòng đã xác minh, không nhận URL / metadata.
+    const frozen = [...images]
+    if (needsImage) outputData['image'] = isLive ? frozen.map((a) => ({ fileId: a.fileId })) : frozen
 
     startTransition(async () => {
-      const result = await submitTask(
+      const result = await (submitAction ?? submitTask)(
         taskId,
         outputData,
         needsPerformerSelect ? performedBy : null,
@@ -110,6 +131,10 @@ export function TaskSubmitForm({ taskId, requiredOutputs, role, isStoreLevelTask
               taskId={taskId}
               value={images}
               onChange={setImages}
+              live={livePhoto ?? null}
+              liveApi={livePhotoApi}
+              disabled={isLive && pending}
+              onBusyChange={setPhotosBusy}
             />
           ) : (
             <FileUploadInput
@@ -150,7 +175,7 @@ export function TaskSubmitForm({ taskId, requiredOutputs, role, isStoreLevelTask
       )}
 
       <div className="flex justify-end">
-        <Button type="submit" disabled={pending} className="w-full sm:w-auto">
+        <Button type="submit" disabled={pending || (isLive && (photosBusy || images.length === 0))} className="w-full sm:w-auto" data-testid="task-submit">
           {pending ? 'Đang nộp...' : 'Nộp kết quả'}
         </Button>
       </div>

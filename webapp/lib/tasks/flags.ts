@@ -6,3 +6,11 @@ import 'server-only'
 export function isTasksArchiveRpcEnabled(): boolean {
   return process.env.TASKS_ARCHIVE_RPC_ENABLED === 'true'
 }
+
+// TASK-CAMERA-1 (Q-242, mig 134): ảnh kết quả phải chụp trực tiếp trong app kèm giờ + vị trí (`photo_policy = live_geo_v1`).
+// OFF = không cho BẬT yêu cầu trên lịch và cron không ghim yêu cầu mới (mọi task mới là `standard`); KHÔNG tắt đường chụp / nộp /
+// đọc ảnh của task ĐÃ ghim `live_geo_v1` — các đường đó đi theo policy của task (review PM 16/12 §4.B). Chỉ bật sau khi DB đã
+// chạy 134 + VERIFY ACL, kho riêng tư (GCS_PRIVATE_BUCKET) đã kiểm. Không cần toạ độ cửa hàng (phạm vi r2.1).
+export function isTasksLivePhotoEnabled(): boolean {
+  return process.env.TASKS_LIVE_PHOTO_ENABLED === 'true'
+}
