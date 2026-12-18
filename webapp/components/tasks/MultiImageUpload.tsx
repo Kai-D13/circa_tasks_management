@@ -9,7 +9,7 @@ import { Camera, Plus, X, Loader2, AlertCircle, RotateCcw, Image as ImageIcon } 
 import { TaskCameraDialog, type CapturedLivePhoto, type LivePhotoContext } from '@/components/tasks/TaskCameraDialog'
 import { livePhotoApi } from '@/components/tasks/livePhotoApi'
 import type { LivePhotoApi } from '@/lib/tasks/livePhotoClient'
-import { formatAccuracy, formatStampTime } from '@/lib/tasks/photoPolicy'
+import { LIVE_PHOTO_FLOW, formatAccuracy, formatStampTime } from '@/lib/tasks/photoPolicy'
 
 // ── Public shape (stored in output_data / task input_data) ──────────────────
 export interface ImageAttachment {
@@ -240,7 +240,7 @@ export function MultiImageUpload({ taskId, value, onChange, live, liveApi, disab
   }
 
   /**
-   * TASK-CAMERA-1 — tải MỘT ảnh chụp trực tiếp đã được server cấp chỗ: thumbnail → ảnh lớn (kho riêng tư) → server xác nhận hai
+   * TASK-CAMERA-1 — tải MỘT ảnh chụp trực tiếp đã được server cấp chỗ: thumbnail → ảnh lớn (khung hình SẠCH, kho chung) → server xác nhận hai
    * object. Thử lại dùng nguyên blob + ID + giờ chụp của slot (không chụp lại, không lấy vị trí mới). Không ghi dòng DB từ client.
    */
   async function processLiveSlot(slot: UploadSlot): Promise<ImageAttachment | null> {
@@ -255,11 +255,12 @@ export function MultiImageUpload({ taskId, value, onChange, live, liveApi, disab
       const o = await api.upload(p.blob, { fileId: p.fileId, variant: 'orig' }, ctrl.signal)
       if ('error' in o) throw new Error(o.error)
       patchSlot(slot.id, { progress: 85 })
-      const c = await api.complete({ fileId: p.fileId, width: p.width, height: p.height })
+      const c = await api.complete({ flow: LIVE_PHOTO_FLOW, fileId: p.fileId, width: p.width, height: p.height })
       if ('error' in c) throw new Error(c.error)
       if (cancelledRef.current.has(slot.id) || !mountedRef.current) return null
       patchSlot(slot.id, { status: 'done', progress: 100 })
-      const url = URL.createObjectURL(p.thumbBlob)
+      // Hiển thị trong form = bản xem trước CÓ DẤU trong bộ nhớ (không phải ảnh đã tải lên).
+      const url = URL.createObjectURL(p.previewBlob)
       liveUrlsRef.current.add(url)
       return {
         url,
@@ -309,7 +310,7 @@ export function MultiImageUpload({ taskId, value, onChange, live, liveApi, disab
   function addLivePhoto(photo: CapturedLivePhoto) {
     const slot: UploadSlot = {
       id: crypto.randomUUID(), file: null, name: 'Ảnh chụp trực tiếp',
-      preview: URL.createObjectURL(photo.thumbBlob), status: 'queued', progress: 0, live: photo,
+      preview: URL.createObjectURL(photo.previewBlob), status: 'queued', progress: 0, live: photo,
     }
     slotsRef.current = [...slotsRef.current, slot]
     setSlots((prev) => [...prev, slot])

@@ -16,7 +16,7 @@ import { ARCHIVE_DISABLED_MESSAGE, runArchiveRpc, type ArchiveAction, type Archi
 import { isTasksArchiveRpcEnabled, isTasksLivePhotoEnabled } from '@/lib/tasks/flags'
 import { isLivePhotoPolicy, isPhotoPolicy, liveOutputProblem, photoPolicyConfigError, type PhotoPolicy } from '@/lib/tasks/photoPolicy'
 import { TASK_RESULT_PUBLIC_BASE } from '@/lib/tasks/server/livePhoto'
-import { isPrivateStorageReady } from '@/lib/storage/gcsPrivate'
+import { isLiveStorageReady } from '@/lib/storage/gcsLive'
 import {
   canCreateTask, smVisibilityAllowed, validateSmStaffSelection, validateSmStoreScope,
 } from '@/lib/tasks/smScope'
@@ -1838,13 +1838,13 @@ export async function createTaskSchedule(data: {
   const osErrSched = await assertOsStoreIds(uniqueStoreIds, { requireActive: true })
   if (osErrSched) return { error: osErrSched }
 
-  // TASK-CAMERA-1 (CAM-01): kiểm TRƯỚC khi tạo bất cứ thứ gì — cờ, kho ảnh riêng tư, có output Ảnh. Cửa hàng đích đã được
+  // TASK-CAMERA-1 (CAM-01): kiểm TRƯỚC khi tạo bất cứ thứ gì — cờ, kho ảnh (GCS), có output Ảnh. Cửa hàng đích đã được
   // assertOsStoreIds xác nhận là OS đang hoạt động. Không cần toạ độ cửa hàng (phạm vi r2.1).
   const wantLivePhoto = data.photoPolicy === 'live_geo_v1'
   if (data.photoPolicy !== undefined && !isPhotoPolicy(data.photoPolicy)) return { error: 'Giá trị yêu cầu ảnh không hợp lệ' }
   if (wantLivePhoto) {
     if (!isTasksLivePhotoEnabled()) return { error: 'Chức năng chụp ảnh trực tiếp chưa được bật' }
-    if (!isPrivateStorageReady()) return { error: 'Kho ảnh riêng tư chưa được cấu hình — chưa bật được yêu cầu chụp trực tiếp, vui lòng báo quản trị' }
+    if (!isLiveStorageReady()) return { error: 'Kho ảnh chưa được cấu hình — chưa bật được yêu cầu chụp trực tiếp, vui lòng báo quản trị' }
     const cfgErr = photoPolicyConfigError('live_geo_v1', data.requiredOutputs)
     if (cfgErr) return { error: cfgErr }
   }
@@ -1955,7 +1955,7 @@ export async function createTaskSchedule(data: {
 // service_role: action này xác thực phiên rồi truyền người gọi (p_actor) + kết quả allowlist super của app; RPC tự kiểm vai admin,
 // chủ lịch (cộng tác viên giữ đúng quyền hiện hành, không đổi được), điều kiện (mẫu có output Ảnh, có cửa hàng OS đang hoạt động)
 // và ghi nhật ký ai đổi / trước / sau. Áp dụng từ lượt tạo task tiếp theo; task đã sinh giữ yêu cầu đã ghim.
-// Cờ tắt hoặc kho riêng tư chưa cấu hình: không BẬT được, vẫn TẮT được.
+// Cờ tắt hoặc kho ảnh chưa cấu hình: không BẬT được, vẫn TẮT được.
 export async function setSchedulePhotoPolicy(scheduleId: string, policy: string): Promise<
   | { success: true; photoPolicy: PhotoPolicy; unchanged: boolean }
   | { error: string; code?: string }
@@ -1967,7 +1967,7 @@ export async function setSchedulePhotoPolicy(scheduleId: string, policy: string)
   if (!isPhotoPolicy(policy)) return { error: 'Giá trị yêu cầu ảnh không hợp lệ' }
   if (policy === 'live_geo_v1') {
     if (!isTasksLivePhotoEnabled()) return { error: 'Chức năng chụp ảnh trực tiếp chưa được bật', code: 'FLAG_OFF' }
-    if (!isPrivateStorageReady()) return { error: 'Kho ảnh riêng tư chưa được cấu hình — vui lòng báo quản trị', code: 'STORAGE_CONFIG' }
+    if (!isLiveStorageReady()) return { error: 'Kho ảnh chưa được cấu hình — vui lòng báo quản trị', code: 'STORAGE_CONFIG' }
   }
 
   const { data, error } = await supabaseAdmin.rpc('rpc_set_schedule_photo_policy', {

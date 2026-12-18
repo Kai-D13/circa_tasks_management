@@ -66,7 +66,7 @@ export function SchedulePhotoPolicyToggle({ scheduleId, policy, canChange, canEn
         <span>{PHOTO_POLICY_LABEL}{pending && ' — đang lưu…'}</span>
       </label>
       <p className="text-[12px] text-muted-foreground">
-        {PHOTO_POLICY_NOTE} Khi bật, nhân viên chỉ nộp được ảnh chụp ngay trong ứng dụng; ảnh được in giờ chụp, vị trí máy và tên nhà thuốc được giao.
+        {PHOTO_POLICY_NOTE} Khi bật, nhân viên chỉ nộp được ảnh chụp ngay trong ứng dụng; khi xem trong ứng dụng, ảnh có giờ chụp, vị trí máy và tên nhà thuốc được giao (tệp ảnh lưu công khai không kèm vị trí).
       </p>
       {!on && !canEnable && (
         <p className="text-[12px] text-muted-foreground">Chức năng chưa được mở trên hệ thống nên chưa bật được.</p>

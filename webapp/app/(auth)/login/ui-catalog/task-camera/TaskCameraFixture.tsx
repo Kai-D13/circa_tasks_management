@@ -17,6 +17,8 @@ import type { Task } from '@/types'
 // complete, discard, nộp, đổi cấu hình lịch) được thay bằng bản chạy trong trình duyệt ⇒ 0 request ghi, không DB, không kho ảnh.
 // Bản giả của `reserve` kiểm giờ chụp + mẫu vị trí bằng CHÍNH captureTimeProblem / sampleProblem như server thật; không có mốc
 // nhà thuốc, khoảng cách hay nhãn gần / xa. Lời gọi được ghi vào window.__liveCalls để test đếm (không chứa toạ độ).
+// Byte của MỌI lần upload (đúng blob component giao cho api.upload — thứ sẽ được PUT lên kho chung) được giữ ở
+// window.__liveUploadBlobs để test kiểm ảnh sạch (không dải dấu, không EXIF / GPS).
 
 export const FIXTURE_TASK = '00000000-0000-4000-8000-00000000c001'
 export const FIXTURE_SCHEDULE = '00000000-0000-4000-8000-00000000c002'
@@ -53,7 +55,7 @@ export interface FixtureOptions {
 
 type Call = { op: string; fileId?: string; variant?: string; bytes?: number; count?: number; performedBy?: string | null; policy?: string; ageMs?: number; capturedAtMs?: number }
 declare global {
-  interface Window { __liveCalls?: Call[] }
+  interface Window { __liveCalls?: Call[]; __liveUploadBlobs?: { fileId?: string; variant?: string; blob: Blob }[] }
 }
 const record = (c: Call) => { (window.__liveCalls ??= []).push(c) }
 const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, reject) => {
@@ -91,6 +93,7 @@ export function TaskCameraFixture({ options }: { options: FixtureOptions }) {
         const m = input.fileId ? metas.get(input.fileId) : undefined
         if (m) { if (input.variant === 'thumb') m.thumbUrl = URL.createObjectURL(blob); else m.url = URL.createObjectURL(blob) }
         record({ op: 'upload', fileId: input.fileId, variant: input.variant, bytes: blob.size })
+        ;(window.__liveUploadBlobs ??= []).push({ fileId: input.fileId, variant: input.variant, blob })
         return { ok: true }
       },
       async complete(input) { record({ op: 'complete', fileId: input.fileId }); return { fileId: input.fileId } },

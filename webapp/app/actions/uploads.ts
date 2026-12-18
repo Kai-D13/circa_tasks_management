@@ -13,8 +13,8 @@ import { carePeriodOf } from '@/lib/care/time'
 import { CARE_PROOF_MAX_BYTES, CARE_PROOF_PUBLIC_BASE, careProofKey, careStaffTaskBlock, isCareProofMime } from '@/lib/care/my'
 import { getCareStaffAccess } from '@/lib/care/server/my'
 import { isCareQaActive } from '@/lib/care/server/qaUi'
-import { PRIVATE_BUCKET_MARKER, createPrivateUploadSession, isPrivateStorageReady } from '@/lib/storage/gcsPrivate'
-import { isLivePhotoPolicy } from '@/lib/tasks/photoPolicy'
+import { LIVE_BUCKET_MARKER, createLiveUploadSession, isLiveStorageReady } from '@/lib/storage/gcsLive'
+import { LIVE_FLOW_RELOAD_VI, LIVE_GEO_RULE_VERSION, LIVE_PHOTO_FLOW, isLivePhotoPolicy } from '@/lib/tasks/photoPolicy'
 import { LIVE_PHOTO_MAX_BYTES, LIVE_PHOTO_MIME, LIVE_THUMB_MAX_BYTES, UUID_RE, livePhotoUrl } from '@/lib/tasks/server/livePhoto'
 
 // Authorized upload-URL minting for direct-to-GCS uploads. THIS IS THE SECURITY
@@ -24,8 +24,10 @@ import { LIVE_PHOTO_MAX_BYTES, LIVE_PHOTO_MIME, LIVE_THUMB_MAX_BYTES, UUID_RE, l
 //                               store_manager of a store-level task. Not archived.
 //   task-inputs/<uploadId>/...→ admin only.
 //   prescriptions/<storeId>/..→ staff/store_manager of that store.
-//   task-photos/<taskId>/<fileId>/… (purpose 'task_live_photo', TASK-CAMERA-1) → KHO RIÊNG TƯ: chỉ người đã được
-//                               reserveTaskPhoto cấp chỗ; key lấy từ DB, không nhận từ client; không có URL công khai.
+//   task-photos/<taskId>/<fileId>/… (purpose 'task_live_photo', TASK-CAMERA-1, mig 135) → kho chung, ảnh SẠCH: chỉ người đã
+//                               được reserveTaskPhoto cấp chỗ, đúng phiên bản luồng; key lấy từ DB, không nhận từ client. Đường
+//                               trả về cho app là route có kiểm quyền (dấu ghép trên server), không phải URL công khai.
+//                               Mọi purpose khác KHÔNG bao giờ cấp key dưới task-photos/ (gcs.ts chặn thêm một lớp).
 // Returns a resumable session URL the browser PUTs the file to, plus the final
 // public URL to persist (same DB shape as the Supabase public URL).
 
@@ -51,12 +53,13 @@ export interface CreateUploadUrlInput {
   boxKey?:      number  // fs_product — 1..5
   fileId?:      string  // task_live_photo — ID do reserveTaskPhoto cấp
   variant?:     'orig' | 'thumb' // task_live_photo — ảnh lớn hoặc thumbnail của cùng ID
+  liveFlow?:    string  // task_live_photo — phiên bản luồng chụp của trình duyệt (LIVE_PHOTO_FLOW); khác / thiếu ⇒ từ chối
 }
 
 type Result = { error: string } | { sessionUrl: string; publicUrl: string; key: string }
 
 export async function createUploadUrl(input: CreateUploadUrlInput): Promise<Result> {
-  // TASK-CAMERA-1: ảnh chụp trực tiếp đi kho riêng tư, KHÔNG phụ thuộc STORAGE_PROVIDER và không có đường Supabase / công khai.
+  // TASK-CAMERA-1: ảnh chụp trực tiếp chỉ đi GCS (kho chung, tiền tố task-photos/) — không có đường Supabase.
   if (input.purpose === 'task_live_photo') return createLivePhotoUploadUrl(input)
 
   // When GCS is off, the client keeps its existing Supabase upload path.
@@ -258,13 +261,15 @@ export async function createUploadUrl(input: CreateUploadUrlInput): Promise<Resu
   }
 }
 
-// TASK-CAMERA-1 (Q-242, mig 134) — phiên upload vào kho RIÊNG TƯ cho một ảnh đã được reserveTaskPhoto cấp chỗ. Server lấy object
-// key từ dòng task_uploaded_files (client chỉ gửi ID + loại ảnh), ràng cỡ + MIME vào phiên, GCS từ chối ghi đè (ifGenerationMatch=0).
-// `publicUrl` trả về là đường đọc CÓ KIỂM QUYỀN của app (/api/tasks/photos/<id>), không phải URL công khai; không trả object key.
+// TASK-CAMERA-1 (Q-242, PM 18/12 — mig 135) — phiên upload vào kho chung cho một ảnh đã được reserveTaskPhoto cấp chỗ. Kiểm phiên
+// bản luồng TRƯỚC khi cấp URL PUT (trình duyệt bản cũ — in dấu vào ảnh — không ghi được object nào). Server lấy object key từ dòng
+// task_uploaded_files (client chỉ gửi ID + loại ảnh), ràng cỡ + MIME vào phiên, GCS từ chối ghi đè (ifGenerationMatch=0).
+// `publicUrl` trả về là đường đọc CÓ KIỂM QUYỀN của app (/api/tasks/photos/<id>); không trả object key.
 async function createLivePhotoUploadUrl(input: CreateUploadUrlInput): Promise<Result> {
   const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
   if (!user) return { error: 'Chưa đăng nhập' }
+  if (input.liveFlow !== LIVE_PHOTO_FLOW) return { error: LIVE_FLOW_RELOAD_VI }
   if (!input.fileId || !UUID_RE.test(input.fileId)) return { error: 'Ảnh không hợp lệ' }
   const variant = input.variant === 'thumb' ? 'thumb' : input.variant === 'orig' ? 'orig' : null
   if (!variant) return { error: 'Ảnh không hợp lệ' }
@@ -272,15 +277,16 @@ async function createLivePhotoUploadUrl(input: CreateUploadUrlInput): Promise<Re
   const size = Number(input.size) || 0
   if (size <= 0) return { error: 'File rỗng' }
   if (size > (variant === 'orig' ? LIVE_PHOTO_MAX_BYTES : LIVE_THUMB_MAX_BYTES)) return { error: 'File vượt giới hạn dung lượng' }
-  if (!isPrivateStorageReady()) return { error: 'Kho ảnh riêng tư chưa được cấu hình — vui lòng báo quản trị' }
+  if (!isLiveStorageReady()) return { error: 'Kho ảnh chưa được cấu hình — vui lòng báo quản trị' }
 
   const { data: row } = await supabaseAdmin
     .from('task_uploaded_files')
-    .select('id, path, thumbnail_path, uploaded_by, photo_policy, bucket, capture_status, discarded_at, linked_at, expires_at')
+    .select('id, path, thumbnail_path, uploaded_by, photo_policy, bucket, rule_version, capture_status, discarded_at, linked_at, expires_at')
     .eq('id', input.fileId).maybeSingle()
-  if (!row || row.uploaded_by !== user.id || !isLivePhotoPolicy(row.photo_policy) || row.bucket !== PRIVATE_BUCKET_MARKER) {
+  if (!row || row.uploaded_by !== user.id || !isLivePhotoPolicy(row.photo_policy) || row.bucket !== LIVE_BUCKET_MARKER) {
     return { error: 'Không tìm thấy ảnh' }
   }
+  if (row.rule_version !== LIVE_GEO_RULE_VERSION) return { error: LIVE_FLOW_RELOAD_VI }
   if (row.discarded_at || row.linked_at || row.capture_status !== 'reserved') return { error: 'Ảnh không còn nhận tải lên — vui lòng chụp lại' }
   // CAM-03: quá hạn nháp ⇒ không mở phiên upload mới, kể cả khi cron chưa kịp đánh dấu.
   if (!(Date.parse(String(row.expires_at)) > Date.now())) return { error: 'Ảnh đã quá hạn 24 giờ — vui lòng chụp lại' }
@@ -289,7 +295,7 @@ async function createLivePhotoUploadUrl(input: CreateUploadUrlInput): Promise<Re
 
   const origin = (await headers()).get('origin') || process.env.NEXT_PUBLIC_APP_URL || 'https://duocsi.circa.vn'
   try {
-    const sessionUrl = await createPrivateUploadSession(key, LIVE_PHOTO_MIME, origin, size)
+    const sessionUrl = await createLiveUploadSession(key, LIVE_PHOTO_MIME, origin, size)
     return { sessionUrl, publicUrl: livePhotoUrl(input.fileId, variant), key: '' }
   } catch (e) {
     console.error('[task-photo upload-url]', e instanceof Error ? e.message : 'lỗi')

@@ -1,5 +1,11 @@
-// TASK-CAMERA-1 (Q-242) — phần CHỈ chạy trên trình duyệt của ảnh chụp trực tiếp: lấy khung hình, vẽ dấu, xuất JPEG, thông báo lỗi
-// camera / vị trí. Luật (giờ, mẫu vị trí, nội dung + bố cục dấu) nằm ở lib/tasks/photoPolicy.ts và dùng chung với server.
+// TASK-CAMERA-1 (Q-242; PM 18/12/2026) — phần CHỈ chạy trên trình duyệt của ảnh chụp trực tiếp: lấy khung hình, vẽ bản xem trước
+// có dấu, xuất JPEG, thông báo lỗi camera / vị trí. Luật (giờ, mẫu vị trí, nội dung + bố cục dấu) nằm ở lib/tasks/photoPolicy.ts.
+//
+// HAI LOẠI ẢNH, không bao giờ lẫn:
+//   - ẢNH TẢI LÊN (encodeClean): mã hoá lại từ CHÍNH khung hình sạch (canvas grabFrame) — không dấu, không EXIF. Kho là bucket
+//     công khai nên mọi byte PUT lên đều coi như công khai.
+//   - BẢN XEM TRƯỚC CÓ DẤU (renderStamped / encodePreview): chỉ nằm trong bộ nhớ trình duyệt (canvas / blob URL), KHÔNG được truyền
+//     cho api.upload. Bản có dấu thật do server ghép khi người có quyền xem / tải (/api/tasks/photos/<id>).
 import { fitWithin, layoutStamp, type StampLines } from '@/lib/tasks/photoPolicy'
 import type { ReserveTaskPhotoInput, ReservedTaskPhoto, CompleteTaskPhotoInput } from '@/app/actions/taskPhotos'
 import type { CreateUploadUrlInput } from '@/app/actions/uploads'
@@ -15,10 +21,13 @@ type Fail = { error: string; code: string }
  * Các lời gọi server của luồng chụp. Component nhận qua prop để fixture / test thay bằng bản giả (0 request ghi); mặc định là
  * server action thật (components/tasks/livePhotoApi.ts).
  */
+/** Ảnh JPEG SẠCH để tải lên — kiểu riêng để không truyền nhầm bản xem trước có dấu vào api.upload. */
+export type CleanJpeg = Blob & { readonly __clean: true }
+
 export interface LivePhotoApi {
   clock(): Promise<{ serverNowMs: number } | Fail>
   reserve(input: ReserveTaskPhotoInput): Promise<ReservedTaskPhoto | Fail>
-  upload(blob: Blob, input: Pick<CreateUploadUrlInput, 'fileId' | 'variant'>, signal?: AbortSignal): Promise<{ ok: true } | { error: string }>
+  upload(blob: CleanJpeg, input: Pick<CreateUploadUrlInput, 'fileId' | 'variant'>, signal?: AbortSignal): Promise<{ ok: true } | { error: string }>
   complete(input: CompleteTaskPhotoInput): Promise<{ fileId: string } | Fail>
   discard(fileId: string): Promise<{ success: true } | Fail>
 }
@@ -39,7 +48,10 @@ export function grabFrame(video: HTMLVideoElement): HTMLCanvasElement {
   return canvas
 }
 
-/** Vẽ `frame` + dải dấu ba dòng (nền tối, chữ sáng) vào `target` (mặc định canvas mới). Không sửa `frame` — để vẽ lại bản cuối khi "Dùng ảnh". */
+/**
+ * BẢN XEM TRƯỚC: vẽ `frame` + dải dấu ba dòng (nền tối, chữ sáng) vào `target` (mặc định canvas mới). Không sửa `frame` — khung
+ * sạch giữ nguyên để mã hoá ảnh tải lên. Kết quả chỉ dùng để hiển thị trong máy, không bao giờ tải lên.
+ */
 export function renderStamped(frame: HTMLCanvasElement, lines: StampLines, target?: HTMLCanvasElement): HTMLCanvasElement {
   const out = target ?? document.createElement('canvas')
   out.width = frame.width
@@ -66,23 +78,35 @@ function toJpeg(canvas: HTMLCanvasElement, quality: number): Promise<Blob> {
   })
 }
 
-/** JPEG của ảnh đã có dấu (không EXIF — Canvas không ghi metadata) + thumbnail 400 px vẽ từ CHÍNH ảnh có dấu. */
-export async function encodeStamped(stamped: HTMLCanvasElement): Promise<{ blob: Blob; thumbBlob: Blob; width: number; height: number }> {
-  let blob = await toJpeg(stamped, LIVE_JPEG_QUALITY)
+function scaledCopy(src: HTMLCanvasElement, maxEdge: number): HTMLCanvasElement {
+  const t = fitWithin(src.width, src.height, maxEdge)
+  const c = document.createElement('canvas')
+  c.width = t.width
+  c.height = t.height
+  const ctx = c.getContext('2d')
+  if (!ctx) throw new Error('Trình duyệt không vẽ được ảnh')
+  ctx.drawImage(src, 0, 0, t.width, t.height)
+  return c
+}
+
+/**
+ * ẢNH TẢI LÊN: JPEG của khung hình SẠCH (không dấu; Canvas không ghi EXIF / GPS) + thumbnail 400 px vẽ từ CHÍNH khung sạch đó.
+ * Ảnh dọc / ngang giữ nguyên hướng của khung; chụp lại tạo khung mới. Không nhận canvas đã vẽ dấu.
+ */
+export async function encodeClean(frame: HTMLCanvasElement): Promise<{ blob: CleanJpeg; thumbBlob: CleanJpeg; width: number; height: number }> {
+  let blob = await toJpeg(frame, LIVE_JPEG_QUALITY)
   for (const q of [0.7, 0.6, 0.5]) {
     if (blob.size <= MAX_BYTES) break
-    blob = await toJpeg(stamped, q)
+    blob = await toJpeg(frame, q)
   }
   if (blob.size > MAX_BYTES) throw new Error('Ảnh vượt giới hạn dung lượng')
-  const t = fitWithin(stamped.width, stamped.height, LIVE_THUMB_EDGE)
-  const thumb = document.createElement('canvas')
-  thumb.width = t.width
-  thumb.height = t.height
-  const tctx = thumb.getContext('2d')
-  if (!tctx) throw new Error('Trình duyệt không vẽ được ảnh')
-  tctx.drawImage(stamped, 0, 0, t.width, t.height)
-  const thumbBlob = await toJpeg(thumb, LIVE_JPEG_QUALITY)
-  return { blob, thumbBlob, width: stamped.width, height: stamped.height }
+  const thumbBlob = await toJpeg(scaledCopy(frame, LIVE_THUMB_EDGE), LIVE_JPEG_QUALITY)
+  return { blob: blob as CleanJpeg, thumbBlob: thumbBlob as CleanJpeg, width: frame.width, height: frame.height }
+}
+
+/** BẢN XEM TRƯỚC thu nhỏ có dấu cho hàng ảnh chờ nộp — chỉ để hiển thị trong máy (blob URL), không tải lên. */
+export async function encodePreview(stamped: HTMLCanvasElement): Promise<Blob> {
+  return toJpeg(scaledCopy(stamped, LIVE_THUMB_EDGE), LIVE_JPEG_QUALITY)
 }
 
 // ── Thông báo lỗi ──────────────────────────────────────────────────────────────────────────────────

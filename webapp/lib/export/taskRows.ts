@@ -20,15 +20,16 @@ const CATEGORY_VI: Record<string, string> = {
   training: 'Training', recall: 'Thu hồi / Kiểm kê', display: 'Trưng bày', audit: 'Kiểm tra', other: 'Khác',
 }
 
-// TASK-CAMERA-1: ảnh chụp trực tiếp nằm ở kho riêng tư (bucket 'gcs-private') — không có URL công khai. Xuất đường đọc CÓ KIỂM
-// QUYỀN của app (người mở link phải đăng nhập và có quyền xem kết quả), và chỉ với ảnh đã thuộc một kết quả đã nộp.
+// TASK-CAMERA-1 (mig 135): object của ảnh chụp trực tiếp (dấu kho 'gcs-pub-live') là ảnh SẠCH trên kho chung; bản có dấu giờ /
+// vị trí chỉ có qua route của app. Excel luôn xuất đường đọc CÓ KIỂM QUYỀN của app (người mở link phải đăng nhập và có quyền xem
+// kết quả) — KHÔNG xuất URL công khai của object — và chỉ với ảnh đã thuộc một kết quả đã nộp.
 // Nguồn của link = KẾT QUẢ đã nộp (output_data.image[] do rpc_submit_task_result dựng từ dòng ảnh đã xác minh), đọc bằng phiên
 // người xuất ⇒ quyền thấy link = quyền đọc kết quả (RLS task_results). Policy tuf_select_live_guard (mig 134) không cho phiên
 // người dùng đọc thẳng dòng ảnh đã nộp trong task_uploaded_files, nên embed bên dưới chỉ còn mang tệp THƯỜNG.
 const APP_ORIGIN = (process.env.NEXT_PUBLIC_APP_URL ?? 'https://duocsi.circa.vn').replace(/\/+$/, '')
 const livePhotoLink = (id: string) => `${APP_ORIGIN}/api/tasks/photos/${id}`
 function exportFileLink(f: { id: string; bucket: string; path: string; result_id: string | null }): string {
-  if (f.bucket === 'gcs-private') return f.result_id ? livePhotoLink(f.id) : ''
+  if (f.bucket === 'gcs-private' || f.bucket === 'gcs-pub-live') return f.result_id ? livePhotoLink(f.id) : ''
   return publicStorageUrl(f.bucket, f.path)
 }
 /** Link ảnh trực tiếp của các kết quả: chỉ nhận phần tử có fileId dạng UUID và mang nhãn live của RPC; không dùng url trong JSON. */

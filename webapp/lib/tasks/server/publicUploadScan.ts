@@ -18,8 +18,11 @@ export const PUBLIC_SCAN_CUTOFF_HOURS = 24
 /** Trần số dòng đọc cho một task khi kiểm chéo; chạm trần ⇒ coi là chưa kiểm đủ, giữ. */
 const TASK_ROWS_CAP = 1000
 const HELD_CAP = 50
-/** Dòng ảnh chụp trực tiếp (migration 134) nằm ở kho riêng tư — phần dọn riêng tư của cron lo, không tính ở đây. */
-const PRIVATE_BUCKET = 'gcs-private'
+/**
+ * Dòng ảnh chụp trực tiếp (mig 134 'gcs-private' — chưa từng phát sinh; mig 135 'gcs-pub-live' — kho chung, tiền tố task-photos/):
+ * phần dọn ảnh trực tiếp của cron lo theo vòng đời riêng, không tính / không xét ở đây.
+ */
+const LIVE_BUCKETS = new Set(['gcs-private', 'gcs-pub-live'])
 const NAME_RE = /^[A-Za-z0-9._-]{1,200}$/
 
 export type PublicScanReason =
@@ -74,7 +77,7 @@ export async function scanPublicOrphanUploads(nowMs: number = Date.now()): Promi
     // Kiểm theo từng dòng trước (không cần DB), gom các dòng còn lại theo task để kiểm chéo.
     const byTask = new Map<string, Candidate[]>()
     for (const f of page) {
-      if (f.bucket === PRIVATE_BUCKET) continue
+      if (f.bucket && LIVE_BUCKETS.has(f.bucket)) continue
       scanned++
       if (f.bucket !== 'gcs') { skip(f.id, 'BUCKET_NOT_SUPPORTED'); continue }
       if (!f.uploaded_by) { skip(f.id, 'NO_UPLOADER'); continue }

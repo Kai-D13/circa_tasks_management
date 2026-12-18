@@ -2,6 +2,11 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   output: 'standalone',
+  // TASK-CAMERA-1 (mig 135): route xem ảnh ghép dấu trên server đọc font Việt đi kèm (OFL) bằng đường dẫn runtime ⇒ khai báo để
+  // bản standalone (Docker) chép font theo; không phụ thuộc font hệ thống của image Alpine.
+  outputFileTracingIncludes: {
+    '/api/tasks/photos/[id]': ['./lib/tasks/server/fonts/**/*'],
+  },
   images: {
     remotePatterns: [
       {

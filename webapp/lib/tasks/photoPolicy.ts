@@ -17,8 +17,23 @@ export function isLivePhotoPolicy(v: unknown): boolean {
   return v === 'live_geo_v1'
 }
 
-/** Phiên bản bộ quy tắc ghi vào metadata từng ảnh — đổi ngưỡng / nội dung dấu ⇒ tăng phiên bản. r2 = không còn đối chiếu nhà thuốc. */
-export const LIVE_GEO_RULE_VERSION = 'live_geo_v1.r2'
+/**
+ * Phiên bản bộ quy tắc ghi vào metadata từng ảnh — đổi ngưỡng / nội dung dấu ⇒ tăng phiên bản. r2 = không còn đối chiếu nhà thuốc.
+ * r3 (PM 18/12, mig 135) = ảnh tải lên là khung hình SẠCH ở kho chung; dấu lưu trong DB và chỉ ghép khi xem / tải qua app.
+ * rpc_task_photo_reserve (135) chỉ nhận đúng giá trị này.
+ */
+export const LIVE_GEO_RULE_VERSION = 'live_geo_v1.r3'
+
+/**
+ * Phiên bản LUỒNG chụp của trình duyệt (PM 18/12 §2.2). Client gửi kèm ở cấp chỗ, mở phiên upload và xác nhận; server từ chối
+ * giá trị khác / thiếu TRƯỚC khi cấp URL PUT vào kho chung ⇒ một bản trình duyệt cũ (đã in dấu vào ảnh) không ghi được object nào.
+ */
+export const LIVE_PHOTO_FLOW = 'pub-clean-1'
+export const LIVE_FLOW_RELOAD_VI = 'Ứng dụng vừa được cập nhật — vui lòng tải lại trang rồi chụp lại'
+
+/** Cảnh báo hiển thị trước khi tải ảnh lên (PM 18/12 §1) — ảnh nằm ở kho công khai. */
+export const PUBLIC_PHOTO_NOTICE_VI =
+  'Ảnh lưu công khai. Vị trí chỉ hiện trong ứng dụng cho người có quyền. Tránh chụp người, toa thuốc hoặc thông tin khách hàng.'
 
 export const LIVE_GEO = {
   /** Mẫu vị trí cũ hơn mức này tại lúc BẤM CHỤP ⇒ chưa lấy được vị trí (đúng 30 giây vẫn hợp lệ). */
@@ -166,11 +181,31 @@ export type StampLines = readonly [string, string, string]
  * Dòng 1–2 không được cắt; dòng 3 (tên nhà thuốc) được ngắt khi dài.
  */
 export function stampLines(i: StampInput): [string, string, string] {
-  const store = [i.storeCode, i.storeName].map((x) => (x ?? '').replace(/\s+/g, ' ').trim()).filter(Boolean).join(' · ')
+  return stampLinesFromStored({
+    capturedAtMs: i.capturedAtMs, locationText: formatCoords(i.sample), accuracyM: i.sample.accuracyM,
+    storeLabel: storeStampLabel(i.storeCode, i.storeName),
+  })
+}
+
+/** Nhãn nhà thuốc của dấu: "<mã> · <tên>", gộp khoảng trắng; trống ⇒ '—'. Cùng luật với rpc_task_photo_reserve (mig 135). */
+export function storeStampLabel(code: string | null | undefined, name: string | null | undefined): string {
+  return [code, name].map((x) => (x ?? '').replace(/\s+/g, ' ').trim()).filter(Boolean).join(' · ') || '—'
+}
+
+/** Dữ liệu dấu đã lưu trong DB (task_photo_stamps + task_uploaded_files) — server dựng lại đúng ba dòng khi trả ảnh. */
+export interface StoredStamp {
+  capturedAtMs: number
+  /** "10.12345, 106.12345" — DB định dạng từ mẫu đã kiểm (5 chữ số thập phân), không nhận chuỗi tự do. */
+  locationText: string
+  accuracyM: number
+  storeLabel: string
+}
+
+export function stampLinesFromStored(i: StoredStamp): [string, string, string] {
   return [
     formatStampTime(i.capturedAtMs),
-    `Vị trí máy  ${formatCoords(i.sample)}  ·  ${formatAccuracy(i.sample.accuracyM)}`,
-    `Task giao tại ${store || '—'}`,
+    `Vị trí máy  ${i.locationText}  ·  ${formatAccuracy(i.accuracyM)}`,
+    `Task giao tại ${i.storeLabel || '—'}`,
   ]
 }
 

@@ -32,6 +32,12 @@ function loadGcsSA(): ServiceAccount {
   return sa
 }
 
+// TASK-CAMERA-1 (mig 135): tiền tố task-photos/ thuộc riêng ảnh chụp trực tiếp (lib/storage/gcsLive.ts). Đường upload / xoá
+// của task thường không bao giờ được ghi hay xoá object dưới tiền tố này.
+function assertNotLivePhotoKey(key: string): void {
+  if (key.replace(/^\/+/, '').startsWith('task-photos/')) throw new Error('Key thuộc vùng ảnh chụp trực tiếp — không dùng đường upload thường')
+}
+
 // Public URL for an object key in the (public) bucket.
 export function publicUrlForKey(key: string): string {
   const base = (process.env.GCS_PUBLIC_BASE_URL ?? '').replace(/\/+$/, '')
@@ -57,6 +63,7 @@ export async function createResumableUploadSession(
   origin: string,
   contentLength?: number,
 ): Promise<string> {
+  assertNotLivePhotoKey(key)
   const sa = loadGcsSA()
   const token = await getAccessToken(sa, RW_SCOPE)
   const url = `https://storage.googleapis.com/upload/storage/v1/b/${encodeURIComponent(bucket())}/o`
@@ -91,6 +98,7 @@ export async function createResumableUploadSession(
 
 // Delete an object (best-effort caller). Returns true on 2xx/404.
 export async function deleteObject(key: string): Promise<boolean> {
+  assertNotLivePhotoKey(key)
   const sa = loadGcsSA()
   const token = await getAccessToken(sa, RW_SCOPE)
   const url = `https://storage.googleapis.com/storage/v1/b/${encodeURIComponent(bucket())}/o/${encodeURIComponent(key)}`
