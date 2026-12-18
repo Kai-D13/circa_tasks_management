@@ -1281,7 +1281,7 @@ export function TaskForm({ stores, users, currentUserRole, currentUserStoreId, t
                     <span>Yêu cầu chụp trực tiếp kèm thời gian và vị trí</span>
                   </label>
                   <p className="text-[12px] text-muted-foreground">
-                    Áp dụng từ lượt tạo task tiếp theo. Nhân viên chỉ nộp được ảnh chụp ngay trong ứng dụng (không chọn ảnh có sẵn); ảnh được in giờ chụp, vị trí máy và tên nhà thuốc được giao.
+                    Áp dụng từ lượt tạo task tiếp theo. Nhân viên chỉ nộp được ảnh chụp ngay trong ứng dụng (không chọn ảnh có sẵn); khi xem trong ứng dụng, ảnh có giờ chụp, vị trí máy và tên nhà thuốc được giao (tệp ảnh lưu công khai không kèm vị trí).
                   </p>
                 </div>
               )}

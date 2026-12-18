@@ -6,17 +6,18 @@ import { toast } from 'sonner'
 import { Camera, Loader2, LocateFixed, RefreshCw, SwitchCamera, X } from 'lucide-react'
 import { StatusBadge, type StatusTone } from '@/components/ds/StatusBadge'
 import {
-  LIVE_GEO, SAMPLE_PROBLEM_VI, clocksDiverged, formatAccuracy, formatCoords, makeServerClock, sampleAgeMs, sampleProblem,
-  sampleReceiptLagMs, serverNowAt, stampLines,
+  LIVE_GEO, LIVE_PHOTO_FLOW, PUBLIC_PHOTO_NOTICE_VI, SAMPLE_PROBLEM_VI, clocksDiverged, formatAccuracy, formatCoords, makeServerClock,
+  sampleAgeMs, sampleProblem, sampleReceiptLagMs, serverNowAt, stampLines,
   type GeoPoint, type SampleTiming, type ServerClock,
 } from '@/lib/tasks/photoPolicy'
 import {
-  cameraErrorMessage, encodeStamped, geolocationErrorMessage, grabFrame, liveCaptureUnsupported, renderStamped,
-  type LivePhotoApi,
+  cameraErrorMessage, encodeClean, encodePreview, geolocationErrorMessage, grabFrame, liveCaptureUnsupported, renderStamped,
+  type CleanJpeg, type LivePhotoApi,
 } from '@/lib/tasks/livePhotoClient'
 
-// TASK-CAMERA-1 (Q-242, phạm vi r2.1) — màn chụp ảnh trực tiếp: xem trực tiếp camera sau, vị trí MÁY tại lúc chụp, xem trước ảnh
-// ĐÃ ĐÓNG DẤU (giờ · vị trí máy + sai số · nhà thuốc được giao), "Chụp lại" / "Dùng ảnh". Mỗi ảnh cố định giờ + mẫu vị trí của
+// TASK-CAMERA-1 (Q-242, phạm vi r2.1; PM 18/12/2026) — màn chụp ảnh trực tiếp: xem trực tiếp camera sau, vị trí MÁY tại lúc chụp,
+// bản xem trước CÓ DẤU (giờ · vị trí máy + sai số · nhà thuốc được giao) chỉ nằm trong máy, "Chụp lại" / "Dùng ảnh". Ảnh tải lên
+// là khung hình SẠCH (kho chung là công khai) — cảnh báo hiển thị trước khi "Dùng ảnh". Mỗi ảnh cố định giờ + mẫu vị trí của
 // riêng nó ngay lúc bấm. KHÔNG đối chiếu với vị trí nhà thuốc: không có nhãn gần / xa, không cảnh báo khoảng cách.
 // Chưa có vị trí hợp lệ (bị từ chối quyền, mẫu quá 30 giây, không đối chiếu được giờ) ⇒ không chụp được, mời lấy lại vị trí.
 // Camera + vị trí chỉ chạy trong lúc màn này mở: đóng, chuyển tab, rời trang hay unmount đều dừng track và bỏ callback muộn.
@@ -30,8 +31,11 @@ export interface LivePhotoContext {
 
 export interface CapturedLivePhoto {
   fileId: string
-  blob: Blob
-  thumbBlob: Blob
+  /** Ảnh TẢI LÊN: khung hình sạch (không dấu, không EXIF) — kho chung là công khai. */
+  blob: CleanJpeg
+  thumbBlob: CleanJpeg
+  /** Bản xem trước thu nhỏ CÓ DẤU — chỉ hiển thị trong máy (blob URL), không bao giờ tải lên. */
+  previewBlob: Blob
   width: number
   height: number
   accuracyM: number
@@ -282,7 +286,7 @@ export function TaskCameraDialog({ context, api, remaining, onAccept, onClose }:
     return () => window.clearInterval(id)
   }, [requestLocation])
 
-  // Bản xem trước ĐÃ ĐÓNG DẤU — đúng ba dòng sẽ nằm trên ảnh tải về.
+  // Bản xem trước có dấu — đúng ba dòng người có quyền sẽ thấy khi xem / tải trong app. Chỉ vẽ trên canvas trong máy.
   useEffect(() => {
     if (!shot || !previewRef.current) return
     renderStamped(shot.frame, stampLines({
@@ -340,7 +344,7 @@ export function TaskCameraDialog({ context, api, remaining, onAccept, onClose }:
     let reservedId: string | null = null
     try {
       const r = await api.reserve({
-        taskId: context.taskId, capturedAtMs: s.capturedAtMs, locationAtMs: s.locationAtMs,
+        flow: LIVE_PHOTO_FLOW, taskId: context.taskId, capturedAtMs: s.capturedAtMs, locationAtMs: s.locationAtMs,
         latitude: s.sample.latitude, longitude: s.sample.longitude, accuracyM: s.sample.accuracyM,
       })
       if ('error' in r) {
@@ -348,14 +352,15 @@ export function TaskCameraDialog({ context, api, remaining, onAccept, onClose }:
         return
       }
       reservedId = r.fileId
-      // Dấu CUỐI CÙNG: cùng khung hình, cùng giờ + mẫu vị trí của ảnh này; nhà thuốc được giao lấy từ dữ liệu task do server trả.
-      const stamped = renderStamped(s.frame, stampLines({
+      // Ảnh TẢI LÊN = khung hình SẠCH (s.frame không bao giờ bị vẽ dấu). Dấu thật do server dựng (lúc cấp chỗ) và ghép khi người
+      // có quyền xem / tải. Bản thu nhỏ có dấu chỉ để xem trong hàng chờ — nằm trong bộ nhớ, không tải lên.
+      const enc = await encodeClean(s.frame)
+      const previewBlob = await encodePreview(renderStamped(s.frame, stampLines({
         capturedAtMs: s.capturedAtMs, sample: s.sample, storeCode: r.storeCode, storeName: r.storeName,
-      }))
-      const enc = await encodeStamped(stamped)
+      })))
       if (!aliveRef.current) { void api.discard(r.fileId).catch(() => {}); return }
       reservedId = null
-      onAccept({ fileId: r.fileId, ...enc, accuracyM: r.accuracyM, capturedAtMs: s.capturedAtMs, expiresAtMs: r.expiresAtMs })
+      onAccept({ fileId: r.fileId, ...enc, previewBlob, accuracyM: r.accuracyM, capturedAtMs: s.capturedAtMs, expiresAtMs: r.expiresAtMs })
       setAdded((n) => n + 1)
       setShot(null)
       if (!geoLoadingRef.current) requestLocation()
@@ -435,7 +440,7 @@ export function TaskCameraDialog({ context, api, remaining, onAccept, onClose }:
         <canvas
           ref={previewRef}
           data-testid="task-camera-preview"
-          aria-label="Ảnh vừa chụp, đã in giờ và vị trí"
+          aria-label="Bản xem trước ảnh vừa chụp, có giờ và vị trí"
           className={`absolute inset-0 m-auto max-h-full max-w-full object-contain ${shot ? '' : 'hidden'}`}
         />
 
@@ -464,7 +469,10 @@ export function TaskCameraDialog({ context, api, remaining, onAccept, onClose }:
         {shot ? (
           <>
             <p className="text-[13px] leading-snug text-white/80" data-testid="task-camera-shot-status">
-              Ảnh đã in giờ chụp, vị trí máy ({formatAccuracy(shot.sample.accuracyM)}) và nhà thuốc được giao. Muốn đổi thì bấm “Chụp lại”.
+              Bản xem trước có giờ chụp, vị trí máy ({formatAccuracy(shot.sample.accuracyM)}) và nhà thuốc được giao. Muốn đổi thì bấm “Chụp lại”.
+            </p>
+            <p className="rounded bg-white/10 px-2 py-1.5 text-[13px] leading-snug text-white" role="note" data-testid="task-camera-public-notice">
+              {PUBLIC_PHOTO_NOTICE_VI} Bấm “Dùng ảnh” là ảnh (không kèm vị trí) được tải lên.
             </p>
             {confirmError && <p role="alert" className="text-[13px] leading-snug text-status-danger">{confirmError}</p>}
             <div className="flex items-center gap-3">

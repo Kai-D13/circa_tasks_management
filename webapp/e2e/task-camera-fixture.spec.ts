@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test'
+import sharp from 'sharp'
 
 // TASK-CAMERA-1 (Q-242, phạm vi r2.1) — luồng chụp trực tiếp trên fixture /login/ui-catalog/task-camera (UI_CATALOG=1, dữ liệu giả,
 // mọi lời gọi server được thay bằng bản chạy trong trình duyệt ⇒ 0 request ghi). Camera = thiết bị giả của Chromium; vị trí =
@@ -7,9 +8,52 @@ import { test, expect, type Page } from '@playwright/test'
 // sai số · nhà thuốc được giao), AC04 (nhiều ảnh, lỗi / thử lại / huỷ, khoá nộp, chỉ gửi fileId, QLCH chọn người thực hiện),
 // AC05 (màn duyệt: giờ chụp + sai số từng ảnh, tải ảnh), AC07 mới (hai vị trí máy rất khác nhau nộp như nhau, không cảnh báo
 // khoảng cách; từ chối quyền vị trí hoặc mẫu cũ vẫn bị chặn), CAM-04 (tuổi mẫu), AC01 (ô cấu hình lịch), form sửa task trực tiếp.
+// PM 18/12/2026 (mig 135): byte tải lên = khung hình SẠCH — kiểm trên đúng blob component giao cho api.upload (thứ được PUT lên kho
+// chung): giải mã ảnh không có dải dấu, không EXIF / APP1 / GPS; ĐỐI CHỨNG ÂM: cùng bộ kiểm trên bản xem trước có dấu phải báo "có dấu"
+// (nếu ai đó đổi lại upload bản có dấu, ca này đỏ). Bản có dấu thật do server ghép — kiểm ở e2e/task-camera-photo-route-unit.spec.ts.
 // Server không chạy với UI_CATALOG=1 ⇒ cả file tự skip (fixture 404).
 
 const FIX = '/login/ui-catalog/task-camera'
+const PUBLIC_NOTICE = 'Ảnh lưu công khai. Vị trí chỉ hiện trong ứng dụng cho người có quyền. Tránh chụp người, toa thuốc hoặc thông tin khách hàng.'
+
+/** Byte của mọi lần upload trong trang (đúng blob giao cho api.upload) — base64 để phân tích ở Node. */
+const uploadedBytes = (page: Page) => page.evaluate(async () => {
+  const list = (window as unknown as { __liveUploadBlobs?: { fileId?: string; variant?: string; blob: Blob }[] }).__liveUploadBlobs ?? []
+  const b64 = async (b: Blob) => { const u = new Uint8Array(await b.arrayBuffer()); let s = ''; for (const x of u) s += String.fromCharCode(x); return btoa(s) }
+  return Promise.all(list.map(async (x) => ({ fileId: x.fileId, variant: x.variant, b64: await b64(x.blob) })))
+})
+const imgBytes = (page: Page, selector: string) => page.locator(selector).first().evaluate(async (img: HTMLImageElement) => {
+  const u = new Uint8Array(await (await fetch(img.src)).arrayBuffer()); let s = ''; for (const x of u) s += String.fromCharCode(x); return btoa(s)
+})
+
+/**
+ * Bộ kiểm "ảnh có dấu không": góc dưới phải là nền dấu tối (≤ 110 mọi kênh) VÀ dải 20 % dưới có chữ trắng. Đồng thời đọc metadata:
+ * EXIF, đoạn APP1 (FF E1), chuỗi "GPS" / "Exif" trong byte. Dùng cho cả ảnh tải lên (phải sạch) và đối chứng âm (bản có dấu).
+ */
+async function jpegFacts(b64: string) {
+  const buf = Buffer.from(b64, 'base64')
+  const meta = await sharp(buf).metadata()
+  const { data, info } = await sharp(buf).raw().toBuffer({ resolveWithObject: true })
+  const at = (x: number, y: number) => { const i = (y * info.width + x) * info.channels; return [data[i], data[i + 1], data[i + 2]] }
+  let white = 0, total = 0
+  for (let y = Math.floor(info.height * 0.8); y < info.height; y++) for (let x = 0; x < info.width; x++) {
+    total++; const [r, g, b] = at(x, y); if (r > 215 && g > 215 && b > 215) white++
+  }
+  let app1 = false
+  for (let i = 2; i + 3 < buf.length; ) {                                  // duyệt các đoạn marker trước SOS
+    if (buf[i] !== 0xff) break
+    const m = buf[i + 1]
+    if (m === 0xda) break
+    if (m === 0xe1) app1 = true
+    i += 2 + buf.readUInt16BE(i + 2)
+  }
+  const cornerMax = Math.max(...at(info.width - 3, info.height - 3))
+  return {
+    magic: [...buf.subarray(0, 3)], format: meta.format, w: info.width, h: info.height, exif: !!meta.exif, app1,
+    textMarkers: /GPS|Exif/.test(buf.toString('latin1')), cornerMax, whiteRatio: white / total,
+    stamped: cornerMax <= 110 && white / total > 0.004,
+  }
+}
 const HERE = { latitude: 10.7774, longitude: 106.7009, accuracy: 20 }
 /** Cách HERE hơn 1.100 km — với phạm vi r2.1 không được tạo ra khác biệt nào ngoài chính dòng toạ độ trên ảnh. */
 const ELSEWHERE = { latitude: 21.0285, longitude: 105.8542, accuracy: 80 }
@@ -85,13 +129,14 @@ async function relocate(page: Page, point: { latitude: number; longitude: number
   await expect(dialog(page)).toHaveAttribute('data-location-state', 'ok')
 }
 
-/** Bấm chụp → màn xem lại (đã in dấu) → "Dùng ảnh"; chờ ảnh vào hàng đợi. */
+/** Bấm chụp → màn xem lại (bản xem trước có dấu + cảnh báo ảnh công khai) → "Dùng ảnh"; chờ ảnh vào hàng đợi. */
 async function shoot(page: Page) {
   const before = (await ops(page, 'reserve')).length
   await expect(page.getByTestId('task-camera-shutter')).toBeEnabled()
   await page.getByTestId('task-camera-shutter').click()
   await expect(page.getByTestId('task-camera-preview')).toBeVisible()
-  await expect(page.getByTestId('task-camera-shot-status')).toContainText('Ảnh đã in giờ chụp, vị trí máy')
+  await expect(page.getByTestId('task-camera-shot-status')).toContainText('Bản xem trước có giờ chụp, vị trí máy')
+  await expect(page.getByTestId('task-camera-public-notice')).toContainText(PUBLIC_NOTICE)
   await page.getByTestId('task-camera-use').click()
   await expect.poll(async () => (await ops(page, 'reserve')).length).toBe(before + 1)
   await expect(page.getByTestId('task-camera-shutter')).toBeVisible()   // quay lại xem trực tiếp để chụp tiếp
@@ -131,7 +176,7 @@ test.describe('task camera — chụp trực tiếp @mobile', () => {
     expect(writes).toEqual([])
   })
 
-  test('chụp → xem lại có dấu BA dòng → dùng ảnh → tải thumb rồi ảnh gốc → nộp chỉ gửi fileId; ảnh là JPEG có dải dấu', async ({ page }) => {
+  test('chụp → xem trước có dấu BA dòng + cảnh báo công khai → dùng ảnh → tải thumb rồi ảnh gốc SẠCH (không dấu / EXIF / GPS) → nộp chỉ gửi fileId', async ({ page }) => {
     const writes = trackWrites(page)
     await recordStampText(page)
     await open(page)
@@ -181,6 +226,9 @@ test.describe('task camera — chụp trực tiếp @mobile', () => {
     expect(all.filter((c) => c.op === 'complete').map((c) => c.fileId)).toEqual([reserve[0].fileId])
     expect(all.map((c) => c.op).indexOf('complete')).toBeGreaterThan(all.map((c) => c.op).lastIndexOf('upload'))
 
+    // Bản xem trước có dấu trong hàng chờ (blob trong máy) — giữ lại để làm đối chứng âm bên dưới.
+    const previewB64 = await imgBytes(page, '[data-testid="live-photo-done"] img')
+
     await expect(page.getByTestId('task-submit')).toBeEnabled()
     await page.getByTestId('task-submit').click()
     const result = page.getByTestId('task-camera-fixture-result')
@@ -188,7 +236,45 @@ test.describe('task camera — chụp trực tiếp @mobile', () => {
     expect(await ops(page, 'submit')).toEqual([{ op: 'submit', count: 1, performedBy: null }])
     await expect(result).not.toContainText(NO_DISTANCE)
 
-    // Ảnh đã tải: JPEG thật, cạnh dài ≤ 1.920, góc dưới là dải dấu nền tối.
+    // BYTE TẢI LÊN (đúng blob giao cho api.upload ⇒ PUT lên kho chung): JPEG sạch — không dải dấu, không EXIF / APP1 / GPS.
+    const sent = await uploadedBytes(page)
+    expect(sent.map((x) => [x.fileId, x.variant])).toEqual([[reserve[0].fileId, 'thumb'], [reserve[0].fileId, 'orig']])
+    const [thumbFacts, origFacts] = await Promise.all(sent.map((x) => jpegFacts(x.b64)))
+    for (const [name, fx] of [['thumb', thumbFacts], ['orig', origFacts]] as const) {
+      expect(fx.magic, name).toEqual([0xff, 0xd8, 0xff])
+      expect(fx.format, name).toBe('jpeg')
+      expect(fx.exif, name).toBe(false)
+      expect(fx.app1, name).toBe(false)
+      expect(fx.textMarkers, name).toBe(false)
+      expect(fx.stamped, `${name} không được có dải dấu: ${JSON.stringify(fx)}`).toBe(false)
+    }
+    expect(Math.max(origFacts.w, origFacts.h)).toBeLessThanOrEqual(1920)
+    expect(Math.max(thumbFacts.w, thumbFacts.h)).toBeLessThanOrEqual(400)
+    expect(origFacts.w / origFacts.h).toBeCloseTo(thumbFacts.w / thumbFacts.h, 1)        // thumbnail vẽ từ cùng khung hình
+
+    // ĐỐI CHỨNG ÂM: cùng bộ kiểm trên bản xem trước CÓ DẤU (chỉ trong máy) phải báo có dấu ⇒ nếu upload là bản có dấu, ca trên đỏ.
+    const previewFacts = await jpegFacts(previewB64)
+    expect(previewFacts.stamped, `bộ kiểm phải nhận ra ảnh có dấu: ${JSON.stringify(previewFacts)}`).toBe(true)
+    expect(previewFacts.exif).toBe(false)
+    // So với KHUNG HÌNH SẠCH: bản xem trước = cùng khung + dải dấu. Thu ảnh tải lên về đúng cỡ bản xem trước rồi so từng vùng:
+    // phần trên (ngoài dải) phải trùng; dải dưới phải khác (ảnh tải lên không có dải).
+    const prevBuf = Buffer.from(previewB64, 'base64')
+    const pm = await sharp(prevBuf).metadata()
+    const rawOf = (b: Buffer) => sharp(b).resize(pm.width!, pm.height!, { fit: 'fill' }).removeAlpha().raw().toBuffer()
+    const [up, pv] = await Promise.all([rawOf(Buffer.from(sent[1].b64, 'base64')), rawOf(prevBuf)])
+    const meanDiff = (y0: number, y1: number) => {
+      let sum = 0, n = 0
+      for (let y = Math.floor(pm.height! * y0); y < Math.floor(pm.height! * y1); y++) for (let x = 0; x < pm.width! * 3; x++) { const i = y * pm.width! * 3 + x; sum += Math.abs(up[i] - pv[i]); n++ }
+      return sum / n
+    }
+    const topDiff = meanDiff(0, 0.5), bandDiff = meanDiff(0.9, 1)
+    expect(topDiff, 'phần trên ảnh tải lên = khung hình của bản xem trước').toBeLessThan(8)
+    expect(bandDiff, 'dải dưới ảnh tải lên KHÁC bản có dấu').toBeGreaterThan(topDiff + 20)
+    // Bằng chứng cho báo cáo: biên của bộ kiểm giữa ảnh tải lên (sạch) và bản xem trước có dấu.
+    const brief = (x: Awaited<ReturnType<typeof jpegFacts>>) => ({ w: x.w, h: x.h, cornerMax: x.cornerMax, whiteRatio: Number(x.whiteRatio.toFixed(4)), exif: x.exif, app1: x.app1 })
+    test.info().annotations.push({ type: 'jpeg-facts', description: JSON.stringify({ orig: brief(origFacts), thumb: brief(thumbFacts), preview: brief(previewFacts), topDiff: Number(topDiff.toFixed(2)), bandDiff: Number(bandDiff.toFixed(2)) }) })
+
+    // Màn duyệt của fixture: ảnh kết quả = object đã tải (sạch); bản có dấu cho người duyệt do route server ghép (test riêng).
     await result.getByRole('button').first().click()
     const row = page.getByTestId('live-photo-row')
     await expect(row).toHaveCount(1)
@@ -202,23 +288,8 @@ test.describe('task camera — chụp trực tiếp @mobile', () => {
     expect(await dl.getAttribute('href')).toMatch(/[?&]dl=1$/)
     const full = page.getByTestId('live-photo-lightbox-meta').getByRole('link', { name: 'Mở cỡ đầy đủ' })
     expect(await full.evaluate((a: HTMLAnchorElement) => [a.target, a.rel, /dl=1/.test(a.href)])).toEqual(['_blank', 'noreferrer', false])
-    const info = await page.locator('img[alt="anh-1.jpg"]').last().evaluate(async (img: HTMLImageElement) => {
-      const buf = new Uint8Array(await (await fetch(img.src)).arrayBuffer())
-      await img.decode()
-      const c = document.createElement('canvas'); c.width = img.naturalWidth; c.height = img.naturalHeight
-      const ctx = c.getContext('2d')!; ctx.drawImage(img, 0, 0)
-      const px = (x: number, y: number) => Array.from(ctx.getImageData(x, y, 1, 1).data.slice(0, 3))
-      // Dải dấu: nền đen 66 % ⇒ mọi kênh ≤ ~0,34 × 255; có chữ trắng trong dải.
-      const bandCorner = px(c.width - 3, c.height - 3)
-      let white = 0
-      const strip = ctx.getImageData(0, Math.floor(c.height * 0.8), c.width, Math.floor(c.height * 0.2)).data
-      for (let i = 0; i < strip.length; i += 4) if (strip[i] > 215 && strip[i + 1] > 215 && strip[i + 2] > 215) white++
-      return { magic: Array.from(buf.slice(0, 3)), w: c.width, h: c.height, bandCorner, white }
-    })
-    expect(info.magic).toEqual([0xff, 0xd8, 0xff])
-    expect(Math.max(info.w, info.h)).toBeLessThanOrEqual(1920)
-    expect(Math.max(...info.bandCorner)).toBeLessThanOrEqual(110)
-    expect(info.white).toBeGreaterThan(200)
+    const shown = await jpegFacts(await imgBytes(page, 'img[alt="anh-1.jpg"]'))
+    expect(shown.stamped).toBe(false)
     expect(writes).toEqual([])
   })
 

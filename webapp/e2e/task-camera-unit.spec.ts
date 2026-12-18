@@ -18,7 +18,7 @@ test.describe('TASK-CAMERA-1 · không còn đối chiếu nhà thuốc @desktop
     for (const gone of ['haversineM', 'classifyLocation', 'LOCATION_STATUS_VI', 'locationNeedsReview', 'reviewSummary', 'storesMissingAnchor',
       'isValidGeoPoint', 'formatDistance']) expect(gone in photoPolicy, gone).toBe(false)
     for (const key of ['defaultRadiusM', 'goodAccuracyM', 'radiusM']) expect(key in LIVE_GEO, key).toBe(false)
-    expect(LIVE_GEO_RULE_VERSION).toBe('live_geo_v1.r2')
+    expect(LIVE_GEO_RULE_VERSION).toBe('live_geo_v1.r3')                  // PM 18/12 — mig 135: ảnh sạch + dấu lưu riêng
   })
 
   test('hai vị trí máy hợp lệ cách nhau rất xa được xét GIỐNG NHAU (không có nhãn theo vị trí)', () => {
